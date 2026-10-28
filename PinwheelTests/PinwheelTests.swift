@@ -73,3 +73,36 @@ struct ConfigStoreTests {
         #expect(config.summary == "Delete, Trips")
     }
 }
+
+struct BurstGroupingTests {
+    private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    @Test func timeClustersSplitOnLongGaps() {
+        let dates = [0, 20, 75, 400, 401, 2000].map { t0.addingTimeInterval($0) }
+        #expect(BurstGrouping.timeClusters(dates: dates, maxGap: 60) == [0..<3, 3..<5, 5..<6])
+    }
+
+    @Test func gapExactlyAtLimitStaysTogether() {
+        let dates = [0, 60].map { t0.addingTimeInterval($0) }
+        #expect(BurstGrouping.timeClusters(dates: dates, maxGap: 60) == [0..<2])
+    }
+
+    @Test func noDatesNoClusters() {
+        #expect(BurstGrouping.timeClusters(dates: [], maxGap: 60).isEmpty)
+    }
+
+    @Test func similarRunsSplitWhereNeighborsDiffer() {
+        // 5 photos: 0~1~2 alike, 2→3 very different, 3~4 alike
+        let runs = BurstGrouping.similarRuns(distances: [0.2, 0.3, 0.9, 0.1], threshold: 0.6)
+        #expect(runs == [0..<3, 3..<5])
+    }
+
+    @Test func unknownDistanceAlwaysSplits() {
+        let runs = BurstGrouping.similarRuns(distances: [0.1, nil, 0.1], threshold: 0.6)
+        #expect(runs == [0..<2, 2..<4])
+    }
+
+    @Test func singlePhotoIsOneRun() {
+        #expect(BurstGrouping.similarRuns(distances: [], threshold: 0.6) == [0..<1])
+    }
+}
