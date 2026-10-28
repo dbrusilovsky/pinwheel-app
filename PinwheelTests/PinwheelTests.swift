@@ -166,3 +166,50 @@ struct BatchWindowTests {
         #expect(w.visible == Array(0..<10))
     }
 }
+
+struct BatchWindowSplitTests {
+    // Library of 10; batch is photos 2...7
+    private func window() -> BatchWindow { BatchWindow(range: 2..<8, libraryCount: 10) }
+
+    @Test func splitMakesTwoAdjacentBatches() throws {
+        let (left, right) = try #require(window().split(before: 5))
+        #expect(left.included == [2, 3, 4])
+        #expect(right.included == [5, 6, 7])
+        // Each half offers the other's edge photo as its neighbor
+        #expect(left.neighborAfter == 5)
+        #expect(right.neighborBefore == 4)
+    }
+
+    @Test func splitKeepsLeftOutPhotos() throws {
+        var w = window()
+        w.tap(3)
+        w.tap(6)
+        let (left, right) = try #require(w.split(before: 5))
+        #expect(left.included == [2, 4])
+        #expect(left.state(of: 3) == .excluded)
+        #expect(right.included == [5, 7])
+        #expect(right.state(of: 6) == .excluded)
+    }
+
+    @Test func leftOutPhotoAtTheCutFallsAway() throws {
+        var w = window()
+        w.tap(4)  // left out, right next to the cut
+        let (left, _) = try #require(w.split(before: 5))
+        #expect(left.included == [2, 3])
+        #expect(left.neighborAfter == 4)
+    }
+
+    @Test func cannotSplitOutsideOrAtTheEdge() {
+        #expect(window().split(before: 2) == nil)  // nothing on the left
+        #expect(window().split(before: 8) == nil)  // that's the neighbor, not inside
+        #expect(window().split(before: 1) == nil)
+    }
+
+    @Test func cannotLeaveASideWithNothingSelected() {
+        var w = window()
+        w.tap(3)
+        w.tap(4)  // 3 and 4 left out; 2 still selected
+        // Cutting before 3 leaves [2] | [3...7 with 3,4 out] → fine
+        #expect(w.split(before: 3) != nil)
+    }
+}

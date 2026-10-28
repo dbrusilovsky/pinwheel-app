@@ -59,6 +59,17 @@ nonisolated struct BatchWindow: Equatable {
         self.libraryCount = libraryCount
     }
 
+    private init(lower: Int, upper: Int, excluded: Set<Int>, libraryCount: Int) {
+        self.lower = lower
+        self.upper = upper
+        self.excluded = excluded.filter { $0 >= lower && $0 <= upper }
+        self.libraryCount = libraryCount
+        dropExcludedEnds()
+    }
+
+    /// The window's extent as a library range.
+    var range: Range<Int> { lower..<(upper + 1) }
+
     var included: [Int] { (lower...upper).filter { !excluded.contains($0) } }
     var neighborBefore: Int? { lower > 0 ? lower - 1 : nil }
     var neighborAfter: Int? { upper + 1 < libraryCount ? upper + 1 : nil }
@@ -83,9 +94,25 @@ nonisolated struct BatchWindow: Equatable {
         case .included:
             guard included.count > 1 else { return }
             excluded.insert(index)
-            // Left-out photos at the ends fall out of the window
-            while excluded.contains(lower) { excluded.remove(lower); lower += 1 }
-            while excluded.contains(upper) { excluded.remove(upper); upper -= 1 }
+            dropExcludedEnds()
         }
+    }
+
+    /// Cuts the window just before `index`, returning the photos before and
+    /// from `index` on as two windows. Left-out photos at the cut fall away,
+    /// as they do when shrinking. Nil unless the cut falls between two
+    /// photos in the window and leaves a selected photo on each side.
+    func split(before index: Int) -> (BatchWindow, BatchWindow)? {
+        guard index > lower, index <= upper else { return nil }
+        let left = BatchWindow(lower: lower, upper: index - 1, excluded: excluded, libraryCount: libraryCount)
+        let right = BatchWindow(lower: index, upper: upper, excluded: excluded, libraryCount: libraryCount)
+        guard !left.included.isEmpty, !right.included.isEmpty else { return nil }
+        return (left, right)
+    }
+
+    // Left-out photos at the ends fall out of the window
+    private mutating func dropExcludedEnds() {
+        while lower < upper, excluded.contains(lower) { excluded.remove(lower); lower += 1 }
+        while upper > lower, excluded.contains(upper) { excluded.remove(upper); upper -= 1 }
     }
 }
