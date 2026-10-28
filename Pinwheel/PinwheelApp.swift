@@ -14,9 +14,10 @@ struct PinwheelApp: App {
             ContentView()
         }
         #if os(macOS)
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1100, height: 820)
         .commands {
-            // ⌘Z belongs to the toolbar's Undo button (undo last sort), not text editing
+            // ⌘Z belongs to the pinwheel's Undo button (undo last sort), not text editing
             CommandGroup(replacing: .undoRedo) {}
         }
         #endif

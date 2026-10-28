@@ -330,7 +330,8 @@ struct ContentView: View {
     // Temporary: remove this line when hiding sorted photos is implemented
     private let showAlbumMembership = true
 
-    private let baseOpacity: CGFloat = 0.60
+    // Wedges are drawn opaque at rest; only wedges outside the active group dim while dragging
+    private let baseOpacity: CGFloat = 1.0
     // Certainty threshold at which releasing the finger commits the swipe
     private let commitThreshold: CGFloat = 0.70
 
@@ -462,34 +463,48 @@ struct ContentView: View {
                         )
                 }
 
+                #if os(macOS)
+                // The title bar is hidden, so give the window a strip to drag it by
+                Color.clear
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+                    .gesture(WindowDragGesture())
+                    .frame(maxHeight: .infinity, alignment: .top)
+                #endif
+
                 // --- Chrome overlay ---
                 VStack {
                     HStack(spacing: 10) {
                         modeToggle
                         if mode == .assign { setupMenu }
+                        #if os(macOS)
+                        if mode == .swipe { undoButton }
+                        #endif
                     }
                     .padding(.top, PlatformLayout.topInset)
-                    #if os(macOS)
-                    if mode == .assign {
-                        Text("Click a wedge to set its action · right-click to change its key")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundColor(.white.opacity(0.85))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.25), in: Capsule())
-                            .padding(.top, 8)
-                    }
-                    #endif
                     Spacer()
                     if mode == .swipe {
                         swipeHUD
                             .padding(.bottom, 48)
                     }
+                    #if os(macOS)
+                    if mode == .assign {
+                        Text("Click a wedge or press its key to set an action · right-click to change the key")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 28)
+                    }
+                    #endif
                 }
                 .padding(.horizontal, 24)
             }
-            .ignoresSafeArea()
         }
+        // Ignore the safe area on the GeometryReader itself so geo.size matches the
+        // space the ZStack draws into; otherwise the hub sits off-center
+        .ignoresSafeArea()
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 640)
         .focusable()
@@ -511,14 +526,6 @@ struct ContentView: View {
                 onCapture:  { keyMap.set($0, for: dir) },
                 onClear:    { keyMap.clear(dir) }
             )
-        }
-        .toolbar {
-            ToolbarItem {
-                Button("Undo", systemImage: "arrow.uturn.backward") { undoSort() }
-                    .keyboardShortcut("z", modifiers: .command)
-                    .disabled(!sorter.canUndo)
-                    .help("Undo the last sort (⌘Z or ←)")
-            }
         }
         #endif
         .sheet(isPresented: $showingAlbumPicker) {
@@ -598,7 +605,7 @@ struct ContentView: View {
     private func wedgeOpacity(for dir: SwipeDirection) -> CGFloat {
         switch mode {
         case .assign:
-            return 0.72
+            return baseOpacity
         case .swipe:
             guard let active = activeDirection else { return baseOpacity }
             // Highlight all wedges that belong to the same effective group
@@ -671,14 +678,22 @@ struct ContentView: View {
     // MARK: - Keyboard (macOS)
 
     private func handleKey(_ press: KeyPress) -> KeyPress.Result {
-        guard mode == .swipe, sorter.count > 0 else { return .ignored }
-        // Leave ⌘/⌃/⌥ shortcuts to the menus and toolbar
+        // Leave ⌘/⌃/⌥ shortcuts to the menus and buttons
         guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
+        let dir = keyMap.direction(for: press.characters.lowercased())
+
+        if mode == .assign {
+            guard let dir else { return .ignored }
+            handleAssignTap(direction: dir)
+            return .handled
+        }
+
         // Swallow presses while a card is moving so they don't stack up
         guard !isFlyingOff, !isDragging else { return .handled }
 
         switch press.key {
         case .space, .rightArrow:
+            guard sorter.count > 0 else { return .ignored }
             // No active direction, so commitSwipe applies .skip
             commitSwipe(translation: CGSize(width: 200, height: 0))
             return .handled
@@ -689,13 +704,20 @@ struct ContentView: View {
             break
         }
 
-        guard let dir = keyMap.direction(for: press.characters.lowercased()),
-              let target = effectiveDirection(for: dir) else { return .ignored }
-        // Light up the target wedge as if the card had been dragged there
-        let rad = target.midAngle * .pi / 180
-        activeDirection = target
+        guard let dir else { return .ignored }
+        // Unlike a drag, a key never borrows a neighbor's action: an empty
+        // wedge's key opens that wedge's picker instead
+        guard assignment(for: dir) != nil else {
+            handleAssignTap(direction: dir)
+            return .handled
+        }
+        guard sorter.count > 0 else { return .ignored }
+
+        // Light up the wedge as if the card had been dragged there
+        let rad = dir.midAngle * .pi / 180
+        activeDirection = dir
         certainty       = 1
-        angleDegrees    = target.midAngle
+        angleDegrees    = dir.midAngle
         commitSwipe(translation: CGSize(width: cos(rad) * 200, height: sin(rad) * 200))
         return .handled
     }
@@ -752,23 +774,51 @@ struct ContentView: View {
     private var modeToggle: some View {
         HStack(spacing: 2) {
             ForEach(AppMode.allCases, id: \.self) { m in
-                Button(m.rawValue) {
+                Button {
                     withAnimation(.easeOut(duration: 0.2)) { mode = m }
+                } label: {
+                    Text(m.rawValue)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundColor(mode == m ? .white : Color.white.opacity(0.5))
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(mode == m ? Color.white.opacity(0.22) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
                 }
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                .foregroundColor(mode == m ? .white : Color.white.opacity(0.5))
-                .padding(.vertical, 8)
-                .padding(.horizontal, 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(mode == m ? Color.white.opacity(0.22) : Color.clear)
-                )
+                #if os(macOS)
+                .buttonStyle(.plain)
+                #endif
                 .animation(.easeOut(duration: 0.15), value: mode)
             }
         }
         .padding(4)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
+
+    private func chromeIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(.white)
+            .frame(width: 40, height: 40)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(Rectangle())
+    }
+
+    #if os(macOS)
+    private var undoButton: some View {
+        Button { undoSort() } label: {
+            chromeIcon("arrow.uturn.backward")
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("z", modifiers: .command)
+        .disabled(!sorter.canUndo)
+        .opacity(sorter.canUndo ? 1 : 0.45)
+        .help("Undo the last sort (⌘Z or ←)")
+    }
+    #endif
 
     // MARK: - Saved setups
 
@@ -786,12 +836,16 @@ struct ContentView: View {
                 }
             }
         } label: {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 40, height: 40)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            chromeIcon("clock.arrow.circlepath")
         }
+        #if os(macOS)
+        // Otherwise macOS draws a full-width pop-up button that shoves the toggle aside
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Start a new setup or switch back to an earlier one")
+        #endif
     }
 
     // MARK: - Swipe HUD
