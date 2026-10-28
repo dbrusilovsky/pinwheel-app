@@ -125,6 +125,7 @@ struct BurstLabView: View {
 private struct CandidateCard: View {
     let candidate: BurstCandidate
     let lab: BurstLab
+    @State private var isSplitting = false
 
     var body: some View {
         let window = lab.window(for: candidate)
@@ -142,6 +143,10 @@ private struct CandidateCard: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(window.visible, id: \.self) { index in
+                        // A cut can go in any gap between two photos inside the batch
+                        if isSplitting, index > window.lower, index <= window.upper {
+                            splitMarker(before: index, enabled: window.split(before: index) != nil)
+                        }
                         thumbnail(index, state: window.state(of: index), window: window)
                     }
                 }
@@ -149,14 +154,24 @@ private struct CandidateCard: View {
             }
 
             HStack {
-                Button("Make Burst from \(selected.count)") { lab.burstify(candidate) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selected.count < 2)
-                Button("Not a Burst") { lab.dismiss(candidate) }
-                Spacer()
-                Text("Tap photos to leave them out · tap the grey ones at either end to add them")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.45))
+                if isSplitting {
+                    Button("Cancel") { isSplitting = false }
+                    Spacer()
+                    Text("Click a scissors line to split the batch there")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.6))
+                } else {
+                    Button("Make Burst from \(selected.count)") { lab.burstify(candidate) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selected.count < 2)
+                    Button("Split…", systemImage: "scissors") { isSplitting = true }
+                        .disabled(window.lower == window.upper)
+                    Button("Not a Burst") { lab.dismiss(candidate) }
+                    Spacer()
+                    Text("Tap photos to leave them out · tap the grey ones at either end to add them")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.45))
+                }
             }
         }
         .padding(14)
@@ -187,7 +202,33 @@ private struct CandidateCard: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(isSplitting)
         .help(state == .neighbor ? "Add to this batch" : (state == .included ? "Leave out" : "Put back"))
+    }
+
+    private func splitMarker(before index: Int, enabled: Bool) -> some View {
+        Button {
+            lab.split(candidate, before: index)
+            isSplitting = false
+        } label: {
+            VStack(spacing: 6) {
+                Rectangle()
+                    .fill(Color.white.opacity(enabled ? 0.7 : 0.2))
+                    .frame(width: 2)
+                Image(systemName: "scissors")
+                    .font(.system(size: 13, weight: .semibold))
+                    .rotationEffect(.degrees(-90))
+                Rectangle()
+                    .fill(Color.white.opacity(enabled ? 0.7 : 0.2))
+                    .frame(width: 2)
+            }
+            .frame(width: 26, height: 130)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.white.opacity(enabled ? 1 : 0.3))
+        .disabled(!enabled)
+        .help(enabled ? "Split here" : "Each side needs a selected photo")
     }
 
     private func neighborGap(_ index: Int, window: BatchWindow) -> String {

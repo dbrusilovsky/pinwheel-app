@@ -129,6 +129,10 @@ final class BurstLab {
     private(set) var trials: [BurstTrial] = []
     /// How the user has grown, shrunk or thinned each candidate
     private var windows: [String: BatchWindow] = [:]
+    /// Candidates the user split, mapped to the two halves that replace them
+    private var splitParts: [String: [BurstCandidate]] = [:]
+    /// Feature-print distance between library[i] and library[i + 1], where known
+    private var neighborDistances: [Int: Double] = [:]
     private var dismissed: Set<String>
     private var triedAssetIDs: Set<String> = []
 
@@ -139,19 +143,27 @@ final class BurstLab {
     }
 
     var candidates: [BurstCandidate] {
-        var result: [BurstCandidate] = []
+        var proposed: [BurstCandidate] = []
         for (cluster, distances) in zip(clusters, clusterDistances) {
             for run in BurstGrouping.similarRuns(distances: distances, threshold: threshold) where run.count >= 2 {
-                let range = (cluster.lowerBound + run.lowerBound)..<(cluster.lowerBound + run.upperBound)
-                let assets = Array(library[range])
-                let id = "\(assets[0].localIdentifier)…\(assets[assets.count - 1].localIdentifier)"
-                guard !dismissed.contains(id),
-                      !assets.contains(where: { triedAssetIDs.contains($0.localIdentifier) }) else { continue }
-                let maxDistance = distances[run.lowerBound..<(run.upperBound - 1)].compactMap { $0 }.max() ?? 0
-                result.append(BurstCandidate(id: id, range: range, assets: assets, maxDistance: maxDistance))
+                proposed.append(makeCandidate((cluster.lowerBound + run.lowerBound)..<(cluster.lowerBound + run.upperBound)))
             }
         }
-        return result
+        // Split candidates are replaced, in place, by their halves (which may be split again)
+        func expand(_ candidate: BurstCandidate) -> [BurstCandidate] {
+            splitParts[candidate.id].map { $0.flatMap(expand) } ?? [candidate]
+        }
+        return proposed.flatMap(expand).filter { candidate in
+            !dismissed.contains(candidate.id)
+                && !candidate.assets.contains { triedAssetIDs.contains($0.localIdentifier) }
+        }
+    }
+
+    private func makeCandidate(_ range: Range<Int>) -> BurstCandidate {
+        let assets = Array(library[range])
+        let id = "\(assets[0].localIdentifier)…\(assets[assets.count - 1].localIdentifier)"
+        let maxDistance = range.dropLast().compactMap { neighborDistances[$0] }.max() ?? 0
+        return BurstCandidate(id: id, range: range, assets: assets, maxDistance: maxDistance)
     }
 
     // MARK: Scanning
@@ -197,6 +209,8 @@ final class BurstLab {
         // Newest first, so recent sets show up while older ones are still scanning
         library = assets
         windows = [:]
+        splitParts = [:]
+        neighborDistances = [:]
         clusters = BurstGrouping.timeClusters(dates: dates, maxGap: maxGap)
             .filter { $0.count >= 2 }
             .reversed()
@@ -221,6 +235,9 @@ final class BurstLab {
                 previous = current
                 photosChecked += 1
             }
+            for (offset, distance) in distances.enumerated() {
+                if let distance { neighborDistances[range.lowerBound + offset] = distance }
+            }
             clusterDistances.append(distances)
         }
     }
@@ -244,6 +261,15 @@ final class BurstLab {
         var window = window(for: candidate)
         window.tap(index)
         windows[candidate.id] = window
+    }
+
+    /// Replaces `candidate` with two candidates, cut just before library[index].
+    func split(_ candidate: BurstCandidate, before index: Int) {
+        guard let (left, right) = window(for: candidate).split(before: index) else { return }
+        let parts = [makeCandidate(left.range), makeCandidate(right.range)]
+        windows[parts[0].id] = left
+        windows[parts[1].id] = right
+        splitParts[candidate.id] = parts
     }
 
     func selectedAssets(in candidate: BurstCandidate) -> [PHAsset] {
