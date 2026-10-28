@@ -106,3 +106,63 @@ struct BurstGroupingTests {
         #expect(BurstGrouping.similarRuns(distances: [], threshold: 0.6) == [0..<1])
     }
 }
+
+struct BatchWindowTests {
+    // Library of 10 photos; the batch starts as photos 4, 5, 6
+    private func window() -> BatchWindow { BatchWindow(range: 4..<7, libraryCount: 10) }
+
+    @Test func showsOneNeighborOnEachSide() {
+        let w = window()
+        #expect(w.visible == [3, 4, 5, 6, 7])
+        #expect(w.state(of: 3) == .neighbor)
+        #expect(w.state(of: 7) == .neighbor)
+    }
+
+    @Test func selectingNeighborGrowsAndRevealsNext() {
+        var w = window()
+        w.tap(7)
+        #expect(w.included == [4, 5, 6, 7])
+        #expect(w.visible == [3, 4, 5, 6, 7, 8])
+        w.tap(3)
+        #expect(w.visible.first == 2)
+    }
+
+    @Test func deselectingMiddleKeepsItInPlace() {
+        var w = window()
+        w.tap(5)
+        #expect(w.included == [4, 6])
+        #expect(w.state(of: 5) == .excluded)
+        #expect(w.visible == [3, 4, 5, 6, 7])
+        w.tap(5)
+        #expect(w.included == [4, 5, 6])
+    }
+
+    @Test func deselectingAnEndShrinksPastOriginal() {
+        var w = window()
+        w.tap(6)
+        #expect(w.included == [4, 5])
+        #expect(w.visible == [3, 4, 5, 6])  // 6 is now the neighbor, 7 is gone
+        #expect(w.state(of: 6) == .neighbor)
+    }
+
+    @Test func shrinkingSkipsLeftOutPhotosAtTheEdge() {
+        var w = window()
+        w.tap(5)  // leave out the middle
+        w.tap(6)  // then the end: 5 and 6 both fall out
+        #expect(w.included == [4])
+        #expect(w.visible == [3, 4, 5])
+    }
+
+    @Test func lastPhotoCannotBeDeselected() {
+        var w = BatchWindow(range: 4..<5, libraryCount: 10)
+        w.tap(4)
+        #expect(w.included == [4])
+    }
+
+    @Test func noNeighborsPastLibraryEnds() {
+        let w = BatchWindow(range: 0..<10, libraryCount: 10)
+        #expect(w.neighborBefore == nil)
+        #expect(w.neighborAfter == nil)
+        #expect(w.visible == Array(0..<10))
+    }
+}
