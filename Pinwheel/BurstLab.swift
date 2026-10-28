@@ -9,6 +9,8 @@ import Observation
 /// A proposed burst: consecutive photos taken close together that look alike.
 struct BurstCandidate: Identifiable {
     let id: String
+    /// Where the proposed set sits in the lab's time-ordered library
+    let range: Range<Int>
     let assets: [PHAsset]
     /// Largest feature-print distance between neighbors in the set
     let maxDistance: Double
@@ -113,7 +115,10 @@ final class BurstLab {
     private(set) var photosToCheck = 0
     private(set) var scanError: String? = nil
 
-    private var clusters: [[PHAsset]] = []
+    /// Every scanned photo, oldest first (no real bursts or screenshots)
+    private(set) var library: [PHAsset] = []
+    /// Runs of `library` taken within `maxGap` of each other, newest first
+    private var clusters: [Range<Int>] = []
     /// Neighbor distances for each scanned cluster; filled in as the scan runs
     private var clusterDistances: [[Double?]] = []
     private var featurePrints: [String: FeaturePrintObservation] = [:]
@@ -122,8 +127,8 @@ final class BurstLab {
     // MARK: Review state
 
     private(set) var trials: [BurstTrial] = []
-    /// Asset IDs the user unticked, per candidate
-    private(set) var excluded: [String: Set<String>] = [:]
+    /// How the user has grown, shrunk or thinned each candidate
+    private var windows: [String: BatchWindow] = [:]
     private var dismissed: Set<String>
     private var triedAssetIDs: Set<String> = []
 
@@ -137,12 +142,13 @@ final class BurstLab {
         var result: [BurstCandidate] = []
         for (cluster, distances) in zip(clusters, clusterDistances) {
             for run in BurstGrouping.similarRuns(distances: distances, threshold: threshold) where run.count >= 2 {
-                let assets = Array(cluster[run])
+                let range = (cluster.lowerBound + run.lowerBound)..<(cluster.lowerBound + run.upperBound)
+                let assets = Array(library[range])
                 let id = "\(assets[0].localIdentifier)…\(assets[assets.count - 1].localIdentifier)"
                 guard !dismissed.contains(id),
                       !assets.contains(where: { triedAssetIDs.contains($0.localIdentifier) }) else { continue }
                 let maxDistance = distances[run.lowerBound..<(run.upperBound - 1)].compactMap { $0 }.max() ?? 0
-                result.append(BurstCandidate(id: id, assets: assets, maxDistance: maxDistance))
+                result.append(BurstCandidate(id: id, range: range, assets: assets, maxDistance: maxDistance))
             }
         }
         return result
@@ -180,16 +186,18 @@ final class BurstLab {
         }
 
         // Newest first, so recent sets show up while older ones are still scanning
+        library = assets
+        windows = [:]
         clusters = BurstGrouping.timeClusters(dates: dates, maxGap: maxGap)
             .filter { $0.count >= 2 }
             .reversed()
-            .map { Array(assets[$0]) }
         clusterDistances = []
         photosChecked = 0
         photosToCheck = clusters.reduce(0) { $0 + $1.count }
 
-        for cluster in clusters {
+        for range in clusters {
             if Task.isCancelled { return }
+            let cluster = Array(library[range])
             var distances: [Double?] = []
             var previous = await featurePrint(for: cluster[0])
             photosChecked += 1
@@ -218,19 +226,19 @@ final class BurstLab {
 
     // MARK: Reviewing
 
-    func isIncluded(_ asset: PHAsset, in candidate: BurstCandidate) -> Bool {
-        !(excluded[candidate.id]?.contains(asset.localIdentifier) ?? false)
+    func window(for candidate: BurstCandidate) -> BatchWindow {
+        windows[candidate.id] ?? BatchWindow(range: candidate.range, libraryCount: library.count)
     }
 
-    func toggle(_ asset: PHAsset, in candidate: BurstCandidate) {
-        var set = excluded[candidate.id] ?? []
-        if set.contains(asset.localIdentifier) { set.remove(asset.localIdentifier) }
-        else { set.insert(asset.localIdentifier) }
-        excluded[candidate.id] = set
+    /// Selects or deselects a photo, or adds a neighbor to the batch.
+    func tap(_ index: Int, in candidate: BurstCandidate) {
+        var window = window(for: candidate)
+        window.tap(index)
+        windows[candidate.id] = window
     }
 
     func selectedAssets(in candidate: BurstCandidate) -> [PHAsset] {
-        candidate.assets.filter { isIncluded($0, in: candidate) }
+        window(for: candidate).included.map { library[$0] }
     }
 
     func dismiss(_ candidate: BurstCandidate) {

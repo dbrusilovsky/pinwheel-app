@@ -124,12 +124,13 @@ private struct CandidateCard: View {
     let lab: BurstLab
 
     var body: some View {
-        let selected = lab.selectedAssets(in: candidate).count
+        let window = lab.window(for: candidate)
+        let selected = lab.selectedAssets(in: candidate)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(candidate.start.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Unknown date")
+                Text(selected.first?.creationDate.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Unknown date")
                     .font(.headline)
-                Text("\(candidate.assets.count) photos over \(spanText(candidate.span)) · max distance \(candidate.maxDistance, specifier: "%.2f")")
+                Text("\(selected.count) photos over \(spanText(span(of: selected))) · max distance \(candidate.maxDistance, specifier: "%.2f")")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.6))
                 Spacer()
@@ -137,31 +138,20 @@ private struct CandidateCard: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(candidate.assets, id: \.localIdentifier) { asset in
-                        let included = lab.isIncluded(asset, in: candidate)
-                        Button { lab.toggle(asset, in: candidate) } label: {
-                            AssetThumbnail(asset: asset, height: 130)
-                                .opacity(included ? 1 : 0.35)
-                                .overlay(alignment: .topTrailing) {
-                                    Image(systemName: included ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 18))
-                                        .foregroundStyle(.white, included ? Color.accentColor : .clear)
-                                        .shadow(radius: 2)
-                                        .padding(6)
-                                }
-                        }
-                        .buttonStyle(.plain)
+                    ForEach(window.visible, id: \.self) { index in
+                        thumbnail(index, state: window.state(of: index), window: window)
                     }
                 }
+                .animation(.easeOut(duration: 0.15), value: window)
             }
 
             HStack {
-                Button("Make Burst from \(selected)") { lab.burstify(candidate) }
+                Button("Make Burst from \(selected.count)") { lab.burstify(candidate) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(selected < 2)
+                    .disabled(selected.count < 2)
                 Button("Not a Burst") { lab.dismiss(candidate) }
                 Spacer()
-                Text("Tap photos to leave them out")
+                Text("Tap photos to leave them out · tap the grey ones at either end to add them")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.45))
             }
@@ -170,8 +160,52 @@ private struct CandidateCard: View {
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func spanText(_ seconds: TimeInterval) -> String {
-        seconds < 90 ? "\(Int(seconds.rounded()))s" : "\(Int((seconds / 60).rounded())) min"
+    @ViewBuilder
+    private func thumbnail(_ index: Int, state: BatchWindow.State, window: BatchWindow) -> some View {
+        let asset = lab.library[index]
+        Button { lab.tap(index, in: candidate) } label: {
+            VStack(spacing: 4) {
+                AssetThumbnail(asset: asset, height: 130)
+                    .grayscale(state == .neighbor ? 1 : 0)
+                    .opacity(state == .included ? 1 : (state == .neighbor ? 0.4 : 0.35))
+                    .overlay(alignment: .topTrailing) {
+                        Image(systemName: state == .included ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.white, state == .included ? Color.accentColor : .clear)
+                            .shadow(radius: 2)
+                            .padding(6)
+                    }
+                // How far a neighbor sits from the batch, so big jumps are obvious
+                Text(state == .neighbor ? neighborGap(index, window: window) : " ")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.5))
+            }
+        }
+        .buttonStyle(.plain)
+        .help(state == .neighbor ? "Add to this batch" : (state == .included ? "Leave out" : "Put back"))
+    }
+
+    private func neighborGap(_ index: Int, window: BatchWindow) -> String {
+        let edge = index < window.lower ? window.lower : window.upper
+        guard let a = lab.library[index].creationDate, let b = lab.library[edge].creationDate else { return "" }
+        let seconds = a.timeIntervalSince(b)
+        return (seconds < 0 ? "−" : "+") + durationText(abs(seconds))
+    }
+
+    private func span(of assets: [PHAsset]) -> TimeInterval {
+        guard let first = assets.first?.creationDate, let last = assets.last?.creationDate else { return 0 }
+        return last.timeIntervalSince(first)
+    }
+
+    private func spanText(_ seconds: TimeInterval) -> String { durationText(seconds) }
+
+    private func durationText(_ seconds: TimeInterval) -> String {
+        switch seconds {
+        case ..<90:     return "\(Int(seconds.rounded()))s"
+        case ..<5400:   return "\(Int((seconds / 60).rounded())) min"
+        case ..<172800: return "\(Int((seconds / 3600).rounded())) hr"
+        default:        return "\(Int((seconds / 86400).rounded())) days"
+        }
     }
 }
 
