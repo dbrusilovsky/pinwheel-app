@@ -42,7 +42,10 @@ struct BurstLabView: View {
         }
         .foregroundColor(.white)
         .onAppear {
-            PhotoSorter.requestAccess { hasAccess = $0 }
+            PhotoSorter.requestAccess { granted in
+                hasAccess = granted
+                if granted { lab.scanIfAuthorized() }
+            }
         }
     }
 
@@ -165,13 +168,15 @@ private struct CandidateCard: View {
         let asset = lab.library[index]
         Button { lab.tap(index, in: candidate) } label: {
             VStack(spacing: 4) {
+                // Unselected photos stay recognizable; neighbors are a touch more muted
                 AssetThumbnail(asset: asset, height: 130)
-                    .grayscale(state == .neighbor ? 1 : 0)
-                    .opacity(state == .included ? 1 : (state == .neighbor ? 0.4 : 0.35))
+                    .saturation(state == .neighbor ? 0.55 : (state == .excluded ? 0.8 : 1))
+                    .opacity(state == .included ? 1 : (state == .neighbor ? 0.68 : 0.75))
                     .overlay(alignment: .topTrailing) {
                         Image(systemName: state == .included ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 18))
-                            .foregroundStyle(.white, state == .included ? Color.accentColor : .clear)
+                            .foregroundStyle(.white)
+                            .background(Circle().fill(state == .included ? Color.accentColor : .black.opacity(0.3)))
                             .shadow(radius: 2)
                             .padding(6)
                     }

@@ -158,7 +158,16 @@ final class BurstLab {
 
     func scan() {
         scanTask?.cancel()
-        scanTask = Task { await runScan() }
+        // Low priority so a background scan doesn't slow down sorting
+        scanTask = Task(priority: .utility) { await runScan() }
+    }
+
+    /// Starts a scan if one hasn't run yet, without ever prompting for access.
+    func scanIfAuthorized() {
+        guard !hasScanned, !isScanning else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        scan()
     }
 
     func cancelScan() {

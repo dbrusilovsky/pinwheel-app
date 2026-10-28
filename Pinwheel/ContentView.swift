@@ -601,6 +601,8 @@ struct ContentView: View {
         }
         .onAppear {
             if mode == .swipe { initializePhotosIfNeeded() }
+            // Get the Burst Lab's list ready before anyone opens the tab
+            burstLab.scanIfAuthorized()
         }
         .onChange(of: mode) { _, newMode in
             if newMode == .swipe { initializePhotosIfNeeded() }
