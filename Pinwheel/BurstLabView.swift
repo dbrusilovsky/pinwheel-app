@@ -225,7 +225,8 @@ private struct TrialCard: View {
                      ok: report.keptAuxiliaryData == report.hadAuxiliaryData)
             }
             if report.edited > 0 {
-                step("Originals with Photos edits (not carried over)", "\(report.edited) of \(report.exported)", ok: false)
+                step("Edits carried over (\(report.editsMode?.rawValue ?? "not imported"))",
+                     "\(report.copiesWithEdits) of \(report.edited)", ok: report.editsCarried)
             }
             step("Imported into “\(BurstLab.albumTitle)”", "\(report.importedIDs.count)",
                  ok: report.importedIDs.count == report.exported)

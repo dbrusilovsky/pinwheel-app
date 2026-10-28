@@ -35,8 +35,19 @@ struct BurstReport {
     var hadAuxiliaryData = 0
     var keptAuxiliaryData = 0
     var auxiliaryKinds: Set<String> = []
-    /// Originals carrying edits, which the exported original doesn't include
+    /// Originals carrying Photos edits
     var edited = 0
+    /// How edits were carried to the copies: kept revertible, or baked into the image
+    var editsMode: EditsMode? = nil
+    /// Imported copies that Photos reports as edited (checked after import)
+    var copiesWithEdits = 0
+    /// Edited versions that Photos rendered without an HDR gain map
+    var editsWithoutHDR = 0
+
+    enum EditsMode: String {
+        case revertible = "revertible"
+        case baked = "baked in"
+    }
     var importedIDs: [String] = []
     /// Of the imported copies, how many Photos reports as part of a burst
     var recognized = 0
@@ -44,6 +55,8 @@ struct BurstReport {
     var notes: [String] = []
     var originalsMoved = false
     var copiesDeleted = false
+
+    var editsCarried: Bool { copiesWithEdits == edited }
 
     var worked: Bool {
         !importedIDs.isEmpty && recognized == importedIDs.count && photosBurstIDs.count == 1
@@ -251,24 +264,21 @@ final class BurstLab {
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            // 1. Export each original and rewrite its maker note with the shared burst ID
-            var rewritten: [(asset: PHAsset, url: URL)] = []
+            // 1. Export each photo's files and stamp them with the shared burst ID.
+            //    Edited photos also bring their edit instructions and edited render.
+            var items: [ImportItem] = []
             for (i, asset) in assets.enumerated() {
                 update(trialID, .working("Exporting and rewriting \(i + 1) of \(assets.count)…"))
-                guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) else {
+                let resources = PHAssetResource.assetResources(for: asset)
+                guard let photo = resources.first(where: { $0.type == .photo }) else {
                     report.notes.append("Skipped a photo with no original file.")
                     continue
                 }
-                let original = dir.appending(path: "original-\(i)-\(resource.originalFilename)")
-                try await PhotoThumbnails.writeOriginal(resource, to: original)
+                let original = dir.appending(path: "original-\(i)-\(photo.originalFilename)")
+                try await PhotoThumbnails.writeOriginal(photo, to: original)
                 report.exported += 1
 
-                let resources = PHAssetResource.assetResources(for: asset)
-                if resources.contains(where: { $0.type == .fullSizePhoto || $0.type == .adjustmentData }) {
-                    report.edited += 1
-                }
-
-                let copy = dir.appending(path: "\(i)-\(resource.originalFilename)")
+                let copy = dir.appending(path: "\(i)-\(photo.originalFilename)")
                 let result = try BurstMetadata.rewrite(original, to: copy, burstID: burstID)
                 if result.hadAppleMakerNote { report.hadAppleMakerNote += 1 }
                 if result.idReadsBack { report.idWritten += 1 }
@@ -279,18 +289,49 @@ final class BurstLab {
                     if result.auxiliaryAfter == result.auxiliaryBefore { report.keptAuxiliaryData += 1 }
                 }
                 if report.makerNoteKeys.isEmpty { report.makerNoteKeys = result.makerNoteKeys }
-                rewritten.append((asset, copy))
-            }
-            if report.edited > 0 {
-                report.notes.append("\(report.edited) original(s) had edits in Photos; the copies are made from the unedited originals, so they won't match what Photos shows.")
+                var item = ImportItem(asset: asset, filename: photo.originalFilename, photo: copy)
+
+                if let render = resources.first(where: { $0.type == .fullSizePhoto }) {
+                    report.edited += 1
+                    let renderOriginal = dir.appending(path: "render-original-\(i)-\(render.originalFilename)")
+                    try await PhotoThumbnails.writeOriginal(render, to: renderOriginal)
+                    // Older renders have no maker note; borrow the original's so the ID has its usual context
+                    let renderCopy = dir.appending(path: "render-\(i)-\(render.originalFilename)")
+                    let renderResult = try BurstMetadata.rewrite(renderOriginal, to: renderCopy, burstID: burstID,
+                                                                 fallbackMakerNote: result.makerNote)
+                    if BurstMetadata.hasGainMap(result.auxiliaryBefore),
+                       !BurstMetadata.hasGainMap(renderResult.auxiliaryAfter) {
+                        report.editsWithoutHDR += 1
+                    }
+                    item.render = renderCopy
+
+                    if let adjustment = resources.first(where: { $0.type == .adjustmentData }) {
+                        let adjustmentURL = dir.appending(path: "adjustment-\(i).plist")
+                        try await PhotoThumbnails.writeOriginal(adjustment, to: adjustmentURL)
+                        item.adjustment = adjustmentURL
+                    }
+                }
+                items.append(item)
             }
             if report.hadAppleMakerNote < report.exported {
                 report.notes.append("\(report.exported - report.hadAppleMakerNote) photo(s) had no Apple maker note; one was created from scratch.")
             }
+            if report.editsWithoutHDR > 0 {
+                report.notes.append("\(report.editsWithoutHDR) edited version(s) were saved by Photos without HDR data, so they'll look flatter than the unedited original. That's how Photos stored the edit, not something the copy lost.")
+            }
 
-            // 2. Import the copies as new photos, keeping each one's date and location
-            update(trialID, .working("Importing \(rewritten.count) copies into Photos…"))
-            report.importedIDs = try await importCopies(rewritten)
+            // 2. Import the copies as new photos, keeping each one's date and location.
+            //    Try to keep edits revertible; if Photos refuses, bake them in.
+            update(trialID, .working("Importing \(items.count) copies into Photos…"))
+            let hasEdits = items.contains { $0.render != nil }
+            do {
+                report.importedIDs = try await importCopies(items, keepEditsRevertible: true)
+                if hasEdits { report.editsMode = .revertible }
+            } catch where hasEdits {
+                report.notes.append("Photos wouldn't accept the edits as revertible (\(error.localizedDescription)), so the edited versions were imported with edits baked in.")
+                report.importedIDs = try await importCopies(items, keepEditsRevertible: false)
+                report.editsMode = .baked
+            }
 
             // 3. Ask Photos whether it treats the copies as one burst
             check(&report)
@@ -300,16 +341,35 @@ final class BurstLab {
         }
     }
 
-    private func importCopies(_ files: [(asset: PHAsset, url: URL)]) async throws -> [String] {
+    /// The files for one copy. `render` and `adjustment` are set for edited photos.
+    private struct ImportItem {
+        let asset: PHAsset
+        let filename: String
+        let photo: URL
+        var render: URL? = nil
+        var adjustment: URL? = nil
+    }
+
+    /// With `keepEditsRevertible`, an edited photo is imported the way Photos
+    /// stores one (original + edit instructions + render), so the copy can
+    /// still be reverted. Otherwise its render becomes the copy's original.
+    private func importCopies(_ items: [ImportItem], keepEditsRevertible: Bool) async throws -> [String] {
         let album = Self.fetchAlbum(titled: Self.albumTitle)
         let created = IdentifierBox()
         try await PHPhotoLibrary.shared().performChanges {
             var placeholders: [PHObjectPlaceholder] = []
-            for (asset, url) in files {
+            for item in items {
                 let request = PHAssetCreationRequest.forAsset()
                 let options = PHAssetResourceCreationOptions()
-                options.originalFilename = url.lastPathComponent
-                request.addResource(with: .photo, fileURL: url, options: options)
+                options.originalFilename = item.filename
+                if let render = item.render, keepEditsRevertible, let adjustment = item.adjustment {
+                    request.addResource(with: .photo, fileURL: item.photo, options: options)
+                    request.addResource(with: .adjustmentData, fileURL: adjustment, options: nil)
+                    request.addResource(with: .fullSizePhoto, fileURL: render, options: nil)
+                } else {
+                    request.addResource(with: .photo, fileURL: item.render ?? item.photo, options: options)
+                }
+                let asset = item.asset
                 request.creationDate = asset.creationDate
                 request.location = asset.location
                 if let placeholder = request.placeholderForCreatedAsset { placeholders.append(placeholder) }
@@ -330,14 +390,20 @@ final class BurstLab {
         let opts = PHFetchOptions()
         opts.includeAllBurstAssets = true
         var recognized = 0
+        var withEdits = 0
         var burstIDs = Set<String>()
         PHAsset.fetchAssets(withLocalIdentifiers: report.importedIDs, options: opts).enumerateObjects { asset, _, _ in
             if let id = asset.burstIdentifier {
                 recognized += 1
                 burstIDs.insert(id)
             }
+            if PHAssetResource.assetResources(for: asset).contains(where: { $0.type == .adjustmentData }) {
+                withEdits += 1
+            }
         }
         report.recognized = recognized
+        // Baked-in edits leave no edit record, so count those from what was sent
+        report.copiesWithEdits = report.editsMode == .baked ? report.edited : withEdits
         report.photosBurstIDs = burstIDs.sorted()
     }
 
@@ -432,6 +498,8 @@ nonisolated enum BurstMetadata {
         var hadAppleMakerNote: Bool
         var idReadsBack: Bool
         var makerNoteKeys: [String]
+        /// The source's Apple maker note, for reuse on a related file
+        var makerNote: [AnyHashable: Any]
         /// True if the copy was written without re-encoding the image
         var lossless: Bool
         var auxiliaryBefore: Set<String>
@@ -445,7 +513,8 @@ nonisolated enum BurstMetadata {
     /// everything attached to them. ImageIO's metadata API can't express maker
     /// notes, so when the ID doesn't read back, it re-encodes the image and
     /// copies the auxiliary images (gain maps, depth, mattes) across by hand.
-    static func rewrite(_ source: URL, to destination: URL, burstID: String) throws -> Result {
+    static func rewrite(_ source: URL, to destination: URL, burstID: String,
+                        fallbackMakerNote: [AnyHashable: Any] = [:]) throws -> Result {
         guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
               let type = CGImageSourceGetType(image) else {
             throw BurstLabError.unreadable(source.lastPathComponent)
@@ -460,7 +529,8 @@ nonisolated enum BurstMetadata {
            readBurstID(at: destination) == burstID {
             lossless = true
         } else {
-            try writeReencoded(image, type: type, properties: properties, makerNote: makerNote,
+            try writeReencoded(image, type: type, properties: properties,
+                               makerNote: makerNote.isEmpty ? fallbackMakerNote : makerNote,
                                to: destination, burstID: burstID)
         }
 
@@ -468,6 +538,7 @@ nonisolated enum BurstMetadata {
         return Result(hadAppleMakerNote: !makerNote.isEmpty,
                       idReadsBack: readBurstID(at: destination) == burstID,
                       makerNoteKeys: keys,
+                      makerNote: makerNote,
                       lossless: lossless,
                       auxiliaryBefore: before,
                       auxiliaryAfter: after)
@@ -506,6 +577,10 @@ nonisolated enum BurstMetadata {
         guard CGImageDestinationFinalize(output) else {
             throw BurstLabError.unwritable(destination.lastPathComponent)
         }
+    }
+
+    static func hasGainMap(_ kinds: Set<String>) -> Bool {
+        kinds.contains("HDR gain map") || kinds.contains("ISO gain map")
     }
 
     static func auxiliaryKinds(in image: CGImageSource) -> Set<String> {
