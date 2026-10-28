@@ -29,6 +29,14 @@ struct BurstReport {
     /// Files that already carried an Apple maker note (iPhone photos)
     var hadAppleMakerNote = 0
     var makerNoteKeys: [String] = []
+    /// Files rewritten without re-encoding (metadata-only copy)
+    var lossless = 0
+    /// Files with HDR gain maps / depth / portrait data, and how many copies kept them
+    var hadAuxiliaryData = 0
+    var keptAuxiliaryData = 0
+    var auxiliaryKinds: Set<String> = []
+    /// Originals carrying edits, which the exported original doesn't include
+    var edited = 0
     var importedIDs: [String] = []
     /// Of the imported copies, how many Photos reports as part of a burst
     var recognized = 0
@@ -255,12 +263,26 @@ final class BurstLab {
                 try await PhotoThumbnails.writeOriginal(resource, to: original)
                 report.exported += 1
 
+                let resources = PHAssetResource.assetResources(for: asset)
+                if resources.contains(where: { $0.type == .fullSizePhoto || $0.type == .adjustmentData }) {
+                    report.edited += 1
+                }
+
                 let copy = dir.appending(path: "\(i)-\(resource.originalFilename)")
                 let result = try BurstMetadata.rewrite(original, to: copy, burstID: burstID)
                 if result.hadAppleMakerNote { report.hadAppleMakerNote += 1 }
                 if result.idReadsBack { report.idWritten += 1 }
+                if result.lossless { report.lossless += 1 }
+                if !result.auxiliaryBefore.isEmpty {
+                    report.hadAuxiliaryData += 1
+                    report.auxiliaryKinds.formUnion(result.auxiliaryBefore)
+                    if result.auxiliaryAfter == result.auxiliaryBefore { report.keptAuxiliaryData += 1 }
+                }
                 if report.makerNoteKeys.isEmpty { report.makerNoteKeys = result.makerNoteKeys }
                 rewritten.append((asset, copy))
+            }
+            if report.edited > 0 {
+                report.notes.append("\(report.edited) original(s) had edits in Photos; the copies are made from the unedited originals, so they won't match what Photos shows.")
             }
             if report.hadAppleMakerNote < report.exported {
                 report.notes.append("\(report.exported - report.hadAppleMakerNote) photo(s) had no Apple maker note; one was created from scratch.")
@@ -391,41 +413,110 @@ nonisolated enum BurstMetadata {
     /// Apple's maker-note key for the burst UUID that Photos groups by
     static let burstKey = "11"
 
+    /// Auxiliary images an iPhone photo can carry alongside the main image.
+    /// Dropping the gain maps makes HDR photos look dim on HDR screens.
+    static let auxiliaryTypes: [(name: String, type: CFString)] = [
+        ("HDR gain map",     kCGImageAuxiliaryDataTypeHDRGainMap),
+        ("ISO gain map",     kCGImageAuxiliaryDataTypeISOGainMap),
+        ("depth",            kCGImageAuxiliaryDataTypeDepth),
+        ("disparity",        kCGImageAuxiliaryDataTypeDisparity),
+        ("portrait matte",   kCGImageAuxiliaryDataTypePortraitEffectsMatte),
+        ("skin matte",       kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte),
+        ("hair matte",       kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte),
+        ("teeth matte",      kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte),
+        ("glasses matte",    kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte),
+        ("sky matte",        kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte),
+    ]
+
     struct Result {
         var hadAppleMakerNote: Bool
         var idReadsBack: Bool
         var makerNoteKeys: [String]
+        /// True if the copy was written without re-encoding the image
+        var lossless: Bool
+        var auxiliaryBefore: Set<String>
+        var auxiliaryAfter: Set<String>
     }
 
     /// Copies the image at `source` to `destination` with `burstID` stored
     /// under the Apple maker note's burst key, then reads it back to check.
+    ///
+    /// It first tries a metadata-only copy, which keeps the image bytes and
+    /// everything attached to them. ImageIO's metadata API can't express maker
+    /// notes, so when the ID doesn't read back, it re-encodes the image and
+    /// copies the auxiliary images (gain maps, depth, mattes) across by hand.
     static func rewrite(_ source: URL, to destination: URL, burstID: String) throws -> Result {
         guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
               let type = CGImageSourceGetType(image) else {
             throw BurstLabError.unreadable(source.lastPathComponent)
         }
-        var properties = (CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any]) ?? [:]
-        var makerNote = (properties[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]) ?? [:]
-        let hadMakerNote = !makerNote.isEmpty
+        let properties = (CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any]) ?? [:]
+        let makerNote = (properties[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]) ?? [:]
         let keys = makerNote.keys.map { "\($0)" }.sorted { (Int($0) ?? .max, $0) < (Int($1) ?? .max, $1) }
+        let before = auxiliaryKinds(in: image)
 
+        var lossless = false
+        if writeLossless(image, type: type, to: destination, burstID: burstID),
+           readBurstID(at: destination) == burstID {
+            lossless = true
+        } else {
+            try writeReencoded(image, type: type, properties: properties, makerNote: makerNote,
+                               to: destination, burstID: burstID)
+        }
+
+        let after = CGImageSourceCreateWithURL(destination as CFURL, nil).map(auxiliaryKinds) ?? []
+        return Result(hadAppleMakerNote: !makerNote.isEmpty,
+                      idReadsBack: readBurstID(at: destination) == burstID,
+                      makerNoteKeys: keys,
+                      lossless: lossless,
+                      auxiliaryBefore: before,
+                      auxiliaryAfter: after)
+    }
+
+    private static func writeLossless(_ image: CGImageSource, type: CFString, to destination: URL, burstID: String) -> Bool {
+        guard let original = CGImageSourceCopyMetadataAtIndex(image, 0, nil),
+              let metadata = CGImageMetadataCreateMutableCopy(original),
+              CGImageMetadataSetValueMatchingImageProperty(
+                  metadata, kCGImagePropertyMakerAppleDictionary, burstKey as CFString, burstID as CFString),
+              let output = CGImageDestinationCreateWithURL(destination as CFURL, type, 1, nil) else {
+            return false
+        }
+        let options = [kCGImageDestinationMetadata: metadata,
+                       kCGImageDestinationMergeMetadata: true] as CFDictionary
+        return CGImageDestinationCopyImageSource(output, image, options, nil)
+    }
+
+    private static func writeReencoded(_ image: CGImageSource, type: CFString, properties: [CFString: Any],
+                                       makerNote: [AnyHashable: Any], to destination: URL, burstID: String) throws {
+        var properties = properties
+        var makerNote = makerNote
         makerNote[burstKey] = burstID
         properties[kCGImagePropertyMakerAppleDictionary] = makerNote
         properties[kCGImageDestinationLossyCompressionQuality] = 0.95
 
         guard let output = CGImageDestinationCreateWithURL(destination as CFURL, type, 1, nil) else {
-            throw BurstLabError.unwritable(source.lastPathComponent)
+            throw BurstLabError.unwritable(destination.lastPathComponent)
         }
         CGImageDestinationAddImageFromSource(output, image, 0, properties as CFDictionary)
-        guard CGImageDestinationFinalize(output) else {
-            throw BurstLabError.unwritable(source.lastPathComponent)
+        for aux in auxiliaryTypes {
+            if let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(image, 0, aux.type) {
+                CGImageDestinationAddAuxiliaryDataInfo(output, aux.type, info)
+            }
         }
+        guard CGImageDestinationFinalize(output) else {
+            throw BurstLabError.unwritable(destination.lastPathComponent)
+        }
+    }
 
-        let readBack = CGImageSourceCreateWithURL(destination as CFURL, nil)
+    static func auxiliaryKinds(in image: CGImageSource) -> Set<String> {
+        Set(auxiliaryTypes.filter { CGImageSourceCopyAuxiliaryDataInfoAtIndex(image, 0, $0.type) != nil }.map(\.name))
+    }
+
+    static func readBurstID(at url: URL) -> String? {
+        let properties = CGImageSourceCreateWithURL(url as CFURL, nil)
             .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
-        let backNote = readBack?[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]
-        let readsBack = backNote?.values.contains { ($0 as? String) == burstID } ?? false
-        return Result(hadAppleMakerNote: hadMakerNote, idReadsBack: readsBack, makerNoteKeys: keys)
+        let makerNote = properties?[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]
+        return makerNote?[burstKey] as? String
     }
 }
 

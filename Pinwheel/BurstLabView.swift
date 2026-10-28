@@ -218,6 +218,15 @@ private struct TrialCard: View {
             step("Burst ID written and read back", "\(report.idWritten) of \(report.exported)",
                  ok: report.idWritten == report.exported)
             step("Already had an iPhone maker note", "\(report.hadAppleMakerNote) of \(report.exported)", ok: nil)
+            step("Written without re-encoding", "\(report.lossless) of \(report.exported)", ok: nil)
+            if report.hadAuxiliaryData > 0 {
+                step("HDR / depth data kept (\(report.auxiliaryKinds.sorted().joined(separator: ", ")))",
+                     "\(report.keptAuxiliaryData) of \(report.hadAuxiliaryData)",
+                     ok: report.keptAuxiliaryData == report.hadAuxiliaryData)
+            }
+            if report.edited > 0 {
+                step("Originals with Photos edits (not carried over)", "\(report.edited) of \(report.exported)", ok: false)
+            }
             step("Imported into “\(BurstLab.albumTitle)”", "\(report.importedIDs.count)",
                  ok: report.importedIDs.count == report.exported)
             step("Copies Photos reports as a burst", "\(report.recognized) of \(report.importedIDs.count)",
