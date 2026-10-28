@@ -252,7 +252,7 @@ enum PlatformLayout {
     #if os(macOS)
     static let photoTargetSize = CGSize(width: 1400, height: 1890)
     static let topInset: CGFloat = 16
-    static let idleHint = "Drag the photo anywhere"
+    static let idleHint = "Drag the photo or press a key"
 
     // Keep the card short enough that the wedges stay visible in a landscape window
     static func cardWidth(in size: CGSize) -> CGFloat {
@@ -320,6 +320,13 @@ struct ContentView: View {
     @State private var isFlyingOff: Bool = false
     @State private var scaleAnchor: UnitPoint = .center
 
+    #if os(macOS)
+    // MARK: Keyboard (macOS)
+    @State private var keyMap = KeyMap()
+    @State private var keyEditingDirection: SwipeDirection? = nil
+    @FocusState private var keyboardFocused: Bool
+    #endif
+
     // Temporary: remove this line when hiding sorted photos is implemented
     private let showAlbumMembership = true
 
@@ -349,6 +356,17 @@ struct ContentView: View {
                         guard mode == .assign else { return }
                         handleAssignTap(direction: dir)
                     }
+                    #if os(macOS)
+                    .contextMenu {
+                        Button("Set Action…") { handleAssignTap(direction: dir) }
+                        Button(keyMap.key(for: dir) == nil ? "Set Key…" : "Change Key…") {
+                            keyEditingDirection = dir
+                        }
+                        if assignment(for: dir) != nil {
+                            Button("Clear Action") { config.set(nil, for: dir.rawValue) }
+                        }
+                    }
+                    #endif
                 }
 
                 // --- Dividers (at sector boundaries) ---
@@ -451,6 +469,17 @@ struct ContentView: View {
                         if mode == .assign { setupMenu }
                     }
                     .padding(.top, PlatformLayout.topInset)
+                    #if os(macOS)
+                    if mode == .assign {
+                        Text("Click a wedge to set its action · right-click to change its key")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.25), in: Capsule())
+                            .padding(.top, 8)
+                    }
+                    #endif
                     Spacer()
                     if mode == .swipe {
                         swipeHUD
@@ -463,6 +492,34 @@ struct ContentView: View {
         }
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 640)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($keyboardFocused)
+        .onKeyPress(phases: .down) { press in handleKey(press) }
+        .onAppear { keyboardFocused = true }
+        // Sheets take focus; hand it back so keys keep working afterwards
+        .onChange(of: showingAlbumPicker) { _, showing in
+            if !showing { keyboardFocused = true }
+        }
+        .onChange(of: keyEditingDirection) { _, dir in
+            if dir == nil { keyboardFocused = true }
+        }
+        .sheet(item: $keyEditingDirection) { dir in
+            KeyCaptureSheet(
+                direction:  dir,
+                currentKey: keyMap.key(for: dir),
+                onCapture:  { keyMap.set($0, for: dir) },
+                onClear:    { keyMap.clear(dir) }
+            )
+        }
+        .toolbar {
+            ToolbarItem {
+                Button("Undo", systemImage: "arrow.uturn.backward") { undoSort() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!sorter.canUndo)
+                    .help("Undo the last sort (⌘Z or ←)")
+            }
+        }
         #endif
         .sheet(isPresented: $showingAlbumPicker) {
             AlbumPickerView { action in
@@ -575,10 +632,15 @@ struct ContentView: View {
                     .font(.system(size: 22))
                     .foregroundColor(.white.opacity(0.55))
             }
-            Text(dir.rawValue)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .foregroundColor(.white.opacity(0.65))
-                .tracking(1)
+            HStack(spacing: 6) {
+                Text(dir.rawValue)
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.65))
+                    .tracking(1)
+                #if os(macOS)
+                if let key = keyMap.key(for: dir) { KeyCap(label: key) }
+                #endif
+            }
         }
         .position(x: x, y: y)
         .allowsHitTesting(false)
@@ -604,6 +666,45 @@ struct ContentView: View {
             if granted { sorter.loadIfNeeded() }
         }
     }
+
+    #if os(macOS)
+    // MARK: - Keyboard (macOS)
+
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        guard mode == .swipe, sorter.count > 0 else { return .ignored }
+        // Leave ⌘/⌃/⌥ shortcuts to the menus and toolbar
+        guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
+        // Swallow presses while a card is moving so they don't stack up
+        guard !isFlyingOff, !isDragging else { return .handled }
+
+        switch press.key {
+        case .space, .rightArrow:
+            // No active direction, so commitSwipe applies .skip
+            commitSwipe(translation: CGSize(width: 200, height: 0))
+            return .handled
+        case .leftArrow:
+            undoSort()
+            return .handled
+        default:
+            break
+        }
+
+        guard let dir = keyMap.direction(for: press.characters.lowercased()),
+              let target = effectiveDirection(for: dir) else { return .ignored }
+        // Light up the target wedge as if the card had been dragged there
+        let rad = target.midAngle * .pi / 180
+        activeDirection = target
+        certainty       = 1
+        angleDegrees    = target.midAngle
+        commitSwipe(translation: CGSize(width: cos(rad) * 200, height: sin(rad) * 200))
+        return .handled
+    }
+
+    private func undoSort() {
+        guard sorter.canUndo, !isFlyingOff else { return }
+        sorter.undo()
+    }
+    #endif
 
     // MARK: - Card scale
 

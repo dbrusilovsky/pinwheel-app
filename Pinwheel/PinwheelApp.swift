@@ -15,6 +15,10 @@ struct PinwheelApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1100, height: 820)
+        .commands {
+            // ⌘Z belongs to the toolbar's Undo button (undo last sort), not text editing
+            CommandGroup(replacing: .undoRedo) {}
+        }
         #endif
     }
 }
