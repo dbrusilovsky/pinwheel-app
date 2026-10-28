@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 import Photos
 
@@ -142,7 +141,7 @@ struct GestureCertainty {
 // MARK: - Photo Card
 
 struct PhotoCardView: View {
-    let image: UIImage?
+    let image: PlatformImage?
     let offset: CGSize
     let tintColor: Color
     let certainty: CGFloat
@@ -162,7 +161,7 @@ struct PhotoCardView: View {
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
+                Image(platformImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
@@ -246,6 +245,47 @@ struct WedgeShape: Shape {
     }
 }
 
+// MARK: - Platform Layout
+
+/// Sizes and system hooks that differ between the iPhone and a Mac window.
+enum PlatformLayout {
+    #if os(macOS)
+    static let photoTargetSize = CGSize(width: 1400, height: 1890)
+    static let topInset: CGFloat = 16
+    static let idleHint = "Drag the photo anywhere"
+
+    // Keep the card short enough that the wedges stay visible in a landscape window
+    static func cardWidth(in size: CGSize) -> CGFloat {
+        min(size.width * 0.88, size.height * 0.62 / 1.35)
+    }
+
+    // Push labels out past the card's edges so they stay readable while sorting
+    static func labelDistance(in size: CGSize) -> CGFloat {
+        max(150, min(size.width, size.height) * 0.38)
+    }
+
+    static func openPhotoSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    #else
+    static let photoTargetSize = CGSize(width: 700, height: 945)
+    static let topInset: CGFloat = 56
+    static let idleHint = "Swipe anywhere"
+
+    static func cardWidth(in size: CGSize) -> CGFloat { size.width * 0.88 }
+
+    static func labelDistance(in size: CGSize) -> CGFloat { 150 }
+
+    static func openPhotoSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+    #endif
+}
+
 // MARK: - App Mode
 
 enum AppMode: String, CaseIterable {
@@ -273,7 +313,7 @@ struct ContentView: View {
     @State private var angleDegrees: Double = 0
 
     // MARK: Swipe mode — photo card
-    @State private var sorter = PhotoSorter(targetSize: CGSize(width: 700, height: 945), contentMode: .aspectFill)
+    @State private var sorter = PhotoSorter(targetSize: PlatformLayout.photoTargetSize, contentMode: .aspectFill)
     @State private var cardOffset: CGSize = .zero
     @State private var cardScale: CGFloat = 1.0
     @State private var cardOpacity: Double = 1.0
@@ -333,7 +373,8 @@ struct ContentView: View {
 
                 // --- Wedge labels (both modes; non-interactive in swipe mode) ---
                 ForEach(SwipeDirection.allCases, id: \.self) { dir in
-                    wedgeLabel(for: dir, center: center)
+                    wedgeLabel(for: dir, center: center,
+                               distance: PlatformLayout.labelDistance(in: geo.size))
                 }
 
                 // --- Swipe mode: photo card + gesture ---
@@ -343,7 +384,7 @@ struct ContentView: View {
                         offset:      cardOffset,
                         tintColor:   activeDirection?.color ?? .clear,
                         certainty:   certainty,
-                        cardWidth:   geo.size.width * 0.88,
+                        cardWidth:   PlatformLayout.cardWidth(in: geo.size),
                         scale:       cardScale,
                         scaleAnchor: scaleAnchor,
                         showBorder:         certainty >= commitThreshold && activeDirection != nil,
@@ -368,7 +409,7 @@ struct ContentView: View {
                                     activeDirection = tracker.direction.flatMap { effectiveDirection(for: $0) }
 
                                     // Compute UnitPoint anchor from where the finger first touched the card
-                                    let cardW = geo.size.width * 0.88
+                                    let cardW = PlatformLayout.cardWidth(in: geo.size)
                                     let cardH = cardW * 1.35
                                     let ox = value.startLocation.x - (geo.size.width  - cardW) / 2
                                     let oy = value.startLocation.y - (geo.size.height - cardH) / 2
@@ -409,7 +450,7 @@ struct ContentView: View {
                         modeToggle
                         if mode == .assign { setupMenu }
                     }
-                    .padding(.top, 56)
+                    .padding(.top, PlatformLayout.topInset)
                     Spacer()
                     if mode == .swipe {
                         swipeHUD
@@ -420,6 +461,9 @@ struct ContentView: View {
             }
             .ignoresSafeArea()
         }
+        #if os(macOS)
+        .frame(minWidth: 720, minHeight: 640)
+        #endif
         .sheet(isPresented: $showingAlbumPicker) {
             AlbumPickerView { action in
                 if let dir = assigningDirection {
@@ -429,11 +473,7 @@ struct ContentView: View {
             }
         }
         .alert("Photo Library Access Required", isPresented: $showingAuthAlert) {
-            Button("Open Settings") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
+            Button("Open Settings") { PlatformLayout.openPhotoSettings() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Please allow Pinwheel to access your photo library in Settings.")
@@ -513,9 +553,8 @@ struct ContentView: View {
 
     // MARK: - Assign mode label
 
-    private func wedgeLabel(for dir: SwipeDirection, center: CGPoint) -> some View {
+    private func wedgeLabel(for dir: SwipeDirection, center: CGPoint, distance dist: CGFloat) -> some View {
         let rad = dir.midAngle * .pi / 180
-        let dist: CGFloat = 150
         let x = center.x + CGFloat(cos(rad)) * dist
         let y = center.y + CGFloat(sin(rad)) * dist
         let action = assignment(for: dir)
@@ -705,7 +744,7 @@ struct ContentView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
-            Text(isDragging ? "Keep swiping…" : "Swipe anywhere")
+            Text(isDragging ? "Keep swiping…" : PlatformLayout.idleHint)
                 .font(.system(size: 15, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(0.7))
                 .padding(.horizontal, 20)
@@ -719,4 +758,3 @@ struct ContentView: View {
 #Preview {
     ContentView()
 }
-#endif
