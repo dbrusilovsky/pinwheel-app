@@ -1,3 +1,4 @@
+#if os(iOS)
 import SwiftUI
 import Photos
 
@@ -252,194 +253,6 @@ enum AppMode: String, CaseIterable {
     case swipe  = "Swipe"
 }
 
-// MARK: - Swipe Action
-
-enum SwipeAction {
-    case addToAlbum(PHAssetCollection)
-    case delete
-    case hide
-    case skip
-
-    var label: String {
-        switch self {
-        case .addToAlbum(let col): return col.localizedTitle ?? "Untitled"
-        case .delete:              return "Delete"
-        case .hide:                return "Hide"
-        case .skip:                return "Do Nothing"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .addToAlbum: return "photo.stack"
-        case .delete:     return "trash"
-        case .hide:       return "eye.slash"
-        case .skip:       return "forward"
-        }
-    }
-}
-
-// MARK: - Album Picker Sheet
-
-// Smart album subtypes shown under "Regular Albums" (excludes media-type filters and Recents)
-private let regularSmartAlbumSubtypes: Set<PHAssetCollectionSubtype> = [
-    .smartAlbumUserLibrary,
-    .smartAlbumFavorites,
-]
-
-struct AlbumPickerView: View {
-    let onSelect: (SwipeAction) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var regularAlbums: [PHAssetCollection] = []
-    @State private var userAlbums:    [PHAssetCollection] = []
-    @State private var sharedAlbums:  [PHAssetCollection] = []
-    @State private var hiddenIDs:     Set<String> = []
-
-    @State private var addToAlbumExpanded: Bool = true
-    @State private var regularExpanded:    Bool = true
-    @State private var albumsExpanded:     Bool = true
-    @State private var sharedExpanded:     Bool = true
-    @State private var hiddenExpanded:     Bool = false
-
-    private let hiddenKey = "pinwheel.hiddenAlbumIDs"
-
-    private var visibleRegular: [PHAssetCollection] { regularAlbums.filter { !hiddenIDs.contains($0.localIdentifier) } }
-    private var visibleUser:    [PHAssetCollection] { userAlbums.filter    { !hiddenIDs.contains($0.localIdentifier) } }
-    private var visibleShared:  [PHAssetCollection] { sharedAlbums.filter  { !hiddenIDs.contains($0.localIdentifier) } }
-    private var hiddenAlbums:   [PHAssetCollection] { (regularAlbums + userAlbums + sharedAlbums).filter { hiddenIDs.contains($0.localIdentifier) } }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    quickActionRow(label: "Do Nothing", icon: "forward",   action: .skip)
-                    quickActionRow(label: "Delete",     icon: "trash",     action: .delete)
-                    quickActionRow(label: "Hide",       icon: "eye.slash", action: .hide)
-                }
-
-                DisclosureGroup(isExpanded: $addToAlbumExpanded) {
-                    if !visibleRegular.isEmpty {
-                        DisclosureGroup(isExpanded: $regularExpanded) {
-                            ForEach(visibleRegular, id: \.localIdentifier) { albumRow($0) }
-                        } label: {
-                            Text("Regular Albums").font(.subheadline).foregroundColor(.secondary)
-                        }
-                    }
-                    if !visibleUser.isEmpty {
-                        DisclosureGroup(isExpanded: $albumsExpanded) {
-                            ForEach(visibleUser, id: \.localIdentifier) { albumRow($0) }
-                        } label: {
-                            Text("Albums").font(.subheadline).foregroundColor(.secondary)
-                        }
-                    }
-                    if !visibleShared.isEmpty {
-                        DisclosureGroup(isExpanded: $sharedExpanded) {
-                            ForEach(visibleShared, id: \.localIdentifier) { albumRow($0) }
-                        } label: {
-                            Text("Shared Albums").font(.subheadline).foregroundColor(.secondary)
-                        }
-                    }
-                    if visibleRegular.isEmpty && visibleUser.isEmpty && visibleShared.isEmpty {
-                        Text("No albums found").foregroundColor(.secondary).font(.subheadline)
-                    }
-                } label: {
-                    Label("Add to Album", systemImage: "photo.stack").font(.headline)
-                }
-
-                if !hiddenAlbums.isEmpty {
-                    DisclosureGroup(isExpanded: $hiddenExpanded) {
-                        ForEach(hiddenAlbums, id: \.localIdentifier) { albumRow($0, isHidden: true) }
-                    } label: {
-                        Label("Hidden Albums", systemImage: "eye.slash")
-                            .font(.subheadline).foregroundColor(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("Assign Action")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-            .onAppear {
-                hiddenIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
-                fetchAndGroup()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func quickActionRow(label: String, icon: String, action: SwipeAction) -> some View {
-        Button {
-            onSelect(action)
-            dismiss()
-        } label: {
-            Label(label, systemImage: icon).foregroundColor(.primary)
-        }
-    }
-
-    @ViewBuilder
-    private func albumRow(_ album: PHAssetCollection, isHidden: Bool = false) -> some View {
-        HStack {
-            Button {
-                onSelect(.addToAlbum(album))
-                dismiss()
-            } label: {
-                Text(album.localizedTitle ?? "Untitled").foregroundColor(.primary)
-            }
-            .buttonStyle(.plain)
-            Spacer()
-            Button {
-                var ids = hiddenIDs
-                if isHidden { ids.remove(album.localIdentifier) }
-                else        { ids.insert(album.localIdentifier) }
-                hiddenIDs = ids
-                UserDefaults.standard.set(Array(ids), forKey: hiddenKey)
-            } label: {
-                Image(systemName: isHidden ? "eye" : "eye.slash")
-                    .foregroundColor(.secondary)
-                    .font(.system(size: 15))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func fetchAndGroup() {
-        var smart:  [PHAssetCollection] = []
-        var user:   [PHAssetCollection] = []
-        var shared: [PHAssetCollection] = []
-
-        PHAssetCollection
-            .fetchAssetCollections(with: .smartAlbum, subtype: .any, options: nil)
-            .enumerateObjects { col, _, _ in
-                guard !(col.localizedTitle ?? "").isEmpty else { return }
-                if regularSmartAlbumSubtypes.contains(col.assetCollectionSubtype) { smart.append(col) }
-            }
-
-        PHAssetCollection
-            .fetchAssetCollections(with: .album, subtype: .any, options: nil)
-            .enumerateObjects { col, _, _ in
-                let title = col.localizedTitle ?? ""
-                guard !title.isEmpty, title != "ForDeletion" else { return }
-                if col.assetCollectionSubtype == .albumCloudShared { return }  // handled separately
-                user.append(col)
-            }
-
-        PHAssetCollection
-            .fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
-            .enumerateObjects { col, _, _ in
-                guard !(col.localizedTitle ?? "").isEmpty else { return }
-                shared.append(col)
-            }
-
-        regularAlbums = smart.sorted  { ($0.localizedTitle ?? "") < ($1.localizedTitle ?? "") }
-        userAlbums    = user.sorted   { ($0.localizedTitle ?? "") < ($1.localizedTitle ?? "") }
-        sharedAlbums  = shared.sorted { ($0.localizedTitle ?? "") < ($1.localizedTitle ?? "") }
-    }
-}
-
 // MARK: - Content View
 
 struct ContentView: View {
@@ -447,7 +260,7 @@ struct ContentView: View {
     @State private var mode: AppMode = .assign
 
     // MARK: Assign mode
-    @State private var assignments: [SwipeDirection: SwipeAction] = [:]
+    @State private var config = ConfigStore(storageKey: "pinwheel.swipeConfig")
     @State private var assigningDirection: SwipeDirection? = nil
     @State private var showingAlbumPicker = false
     @State private var showingAuthAlert = false
@@ -460,18 +273,14 @@ struct ContentView: View {
     @State private var angleDegrees: Double = 0
 
     // MARK: Swipe mode — photo card
-    @State private var photoResult: PHFetchResult<PHAsset>? = nil
-    @State private var currentPhotoIndex: Int = 0
-    @State private var forDeletionAlbum: PHAssetCollection? = nil
-    @State private var currentImage: UIImage? = nil
-    @State private var currentPhotoAlbums: [String] = []
+    @State private var sorter = PhotoSorter(targetSize: CGSize(width: 700, height: 945), contentMode: .aspectFill)
     @State private var cardOffset: CGSize = .zero
     @State private var cardScale: CGFloat = 1.0
     @State private var cardOpacity: Double = 1.0
     @State private var isFlyingOff: Bool = false
     @State private var scaleAnchor: UnitPoint = .center
 
-    // Temporary: remove this line (and the fetchAlbumMemberships call) when hiding sorted photos is implemented
+    // Temporary: remove this line when hiding sorted photos is implemented
     private let showAlbumMembership = true
 
     private let baseOpacity: CGFloat = 0.60
@@ -530,7 +339,7 @@ struct ContentView: View {
                 // --- Swipe mode: photo card + gesture ---
                 if mode == .swipe {
                     PhotoCardView(
-                        image:       currentImage,
+                        image:       sorter.currentImage,
                         offset:      cardOffset,
                         tintColor:   activeDirection?.color ?? .clear,
                         certainty:   certainty,
@@ -538,9 +347,9 @@ struct ContentView: View {
                         scale:       cardScale,
                         scaleAnchor: scaleAnchor,
                         showBorder:         certainty >= commitThreshold && activeDirection != nil,
-                        pendingActionLabel: activeDirection.flatMap { assignments[$0] }?.label,
-                        pendingActionIcon:  activeDirection.flatMap { assignments[$0] }?.icon,
-                        albumNames:         showAlbumMembership ? currentPhotoAlbums : []
+                        pendingActionLabel: activeDirection.flatMap { assignment(for: $0) }?.label,
+                        pendingActionIcon:  activeDirection.flatMap { assignment(for: $0) }?.icon,
+                        albumNames:         showAlbumMembership ? sorter.currentAlbums : []
                     )
                     .opacity(cardOpacity)
                     .allowsHitTesting(false)
@@ -596,8 +405,11 @@ struct ContentView: View {
 
                 // --- Chrome overlay ---
                 VStack {
-                    modeToggle
-                        .padding(.top, 56)
+                    HStack(spacing: 10) {
+                        modeToggle
+                        if mode == .assign { setupMenu }
+                    }
+                    .padding(.top, 56)
                     Spacer()
                     if mode == .swipe {
                         swipeHUD
@@ -611,7 +423,7 @@ struct ContentView: View {
         .sheet(isPresented: $showingAlbumPicker) {
             AlbumPickerView { action in
                 if let dir = assigningDirection {
-                    assignments[dir] = action
+                    config.set(action, for: dir.rawValue)
                 }
                 assigningDirection = nil
             }
@@ -625,6 +437,14 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Please allow Pinwheel to access your photo library in Settings.")
+        }
+        .alert("Couldn't Sort Photo", isPresented: Binding(
+            get: { sorter.lastError != nil },
+            set: { if !$0 { sorter.clearError() } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sorter.lastError ?? "")
         }
         .onAppear {
             if mode == .swipe { initializePhotosIfNeeded() }
@@ -641,10 +461,14 @@ struct ContentView: View {
         .east, .southEast, .south, .southWest, .west, .northWest, .north, .northEast
     ]
 
+    private func assignment(for dir: SwipeDirection) -> SortAction? {
+        config.bindings[dir.rawValue]
+    }
+
     // Returns the nearest assigned direction for `dir`, walking the ring both ways.
     // Returns nil only when nothing at all is assigned.
     private func effectiveDirection(for dir: SwipeDirection) -> SwipeDirection? {
-        if assignments[dir] != nil { return dir }
+        if assignment(for: dir) != nil { return dir }
         guard let idx = ringOrder.firstIndex(of: dir) else { return nil }
         let n = ringOrder.count
         var cw: (dir: SwipeDirection, dist: Int)?
@@ -652,11 +476,11 @@ struct ContentView: View {
         for step in 1..<n {
             if cw == nil {
                 let c = ringOrder[(idx + step) % n]
-                if assignments[c] != nil { cw = (c, step) }
+                if assignment(for: c) != nil { cw = (c, step) }
             }
             if ccw == nil {
                 let c = ringOrder[(idx - step + n) % n]
-                if assignments[c] != nil { ccw = (c, step) }
+                if assignment(for: c) != nil { ccw = (c, step) }
             }
             if cw != nil && ccw != nil { break }
         }
@@ -694,7 +518,7 @@ struct ContentView: View {
         let dist: CGFloat = 150
         let x = center.x + CGFloat(cos(rad)) * dist
         let y = center.y + CGFloat(sin(rad)) * dist
-        let action = assignments[dir]
+        let action = assignment(for: dir)
 
         return VStack(spacing: 5) {
             if let action {
@@ -724,142 +548,21 @@ struct ContentView: View {
     // MARK: - Album assignment
 
     private func handleAssignTap(direction: SwipeDirection) {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        switch status {
-        case .authorized, .limited:
-            assigningDirection = direction
-            showingAlbumPicker = true
-        case .notDetermined:
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { newStatus in
-                DispatchQueue.main.async {
-                    if newStatus == .authorized || newStatus == .limited {
-                        assigningDirection = direction
-                        showingAlbumPicker = true
-                    } else {
-                        showingAuthAlert = true
-                    }
-                }
+        PhotoSorter.requestAccess { granted in
+            if granted {
+                assigningDirection = direction
+                showingAlbumPicker = true
+            } else {
+                showingAuthAlert = true
             }
-        default:
-            showingAuthAlert = true
         }
     }
 
     // MARK: - Photo management
 
     private func initializePhotosIfNeeded() {
-        guard photoResult == nil else { return }
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        switch status {
-        case .authorized, .limited:
-            fetchPhotos()
-        case .notDetermined:
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { s in
-                DispatchQueue.main.async {
-                    if s == .authorized || s == .limited { fetchPhotos() }
-                }
-            }
-        default:
-            break
-        }
-    }
-
-    private func fetchPhotos() {
-        let opts = PHFetchOptions()
-        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let result = PHAsset.fetchAssets(with: .image, options: opts)
-        photoResult = result
-        currentPhotoIndex = 0
-        loadCurrentPhoto()
-        ensureForDeletionAlbum()
-    }
-
-    private func loadCurrentPhoto() {
-        guard let result = photoResult, result.count > 0 else { return }
-        let asset = result.object(at: currentPhotoIndex % result.count)
-        if showAlbumMembership { fetchAlbumMemberships(for: asset) }
-        let opts = PHImageRequestOptions()
-        opts.deliveryMode = .opportunistic
-        opts.isNetworkAccessAllowed = true
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: 700, height: 945),
-            contentMode: .aspectFill,
-            options: opts
-        ) { image, _ in
-            DispatchQueue.main.async {
-                if let image { currentImage = image }
-            }
-        }
-    }
-
-    private func advancePhoto() {
-        guard let result = photoResult, result.count > 0 else { return }
-        currentPhotoIndex = (currentPhotoIndex + 1) % result.count
-        currentImage = nil
-        currentPhotoAlbums = []
-        loadCurrentPhoto()
-    }
-
-    private func fetchAlbumMemberships(for asset: PHAsset) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var names: [String] = []
-            PHAssetCollection
-                .fetchAssetCollectionsContaining(asset, with: .album, options: nil)
-                .enumerateObjects { col, _, _ in
-                    let title = col.localizedTitle ?? ""
-                    if !title.isEmpty, title != "ForDeletion" { names.append(title) }
-                }
-            PHAssetCollection
-                .fetchAssetCollectionsContaining(asset, with: .smartAlbum, options: nil)
-                .enumerateObjects { col, _, _ in
-                    if regularSmartAlbumSubtypes.contains(col.assetCollectionSubtype),
-                       let title = col.localizedTitle { names.append(title) }
-                }
-            DispatchQueue.main.async { currentPhotoAlbums = names }
-        }
-    }
-
-    // MARK: - ForDeletion album
-
-    private func ensureForDeletionAlbum() {
-        let opts = PHFetchOptions()
-        opts.predicate = NSPredicate(format: "title = %@", "ForDeletion")
-        let existing = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: opts)
-        if let album = existing.firstObject {
-            forDeletionAlbum = album
-            return
-        }
-        PHPhotoLibrary.shared().performChanges {
-            PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: "ForDeletion")
-        } completionHandler: { success, _ in
-            guard success else { return }
-            let created = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: opts)
-            DispatchQueue.main.async { forDeletionAlbum = created.firstObject }
-        }
-    }
-
-    private func applyAction(_ action: SwipeAction) {
-        guard let result = photoResult, result.count > 0 else { return }
-        let asset = result.object(at: currentPhotoIndex % result.count)
-        switch action {
-        case .addToAlbum(let album):
-            PHPhotoLibrary.shared().performChanges {
-                guard let req = PHAssetCollectionChangeRequest(for: album) else { return }
-                req.addAssets([asset] as NSArray)
-            }
-        case .delete:
-            guard let album = forDeletionAlbum else { return }
-            PHPhotoLibrary.shared().performChanges {
-                guard let req = PHAssetCollectionChangeRequest(for: album) else { return }
-                req.addAssets([asset] as NSArray)
-            }
-        case .hide:
-            PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest(for: asset).isHidden = true
-            }
-        case .skip:
-            break
+        PhotoSorter.requestAccess { granted in
+            if granted { sorter.loadIfNeeded() }
         }
     }
 
@@ -886,11 +589,8 @@ struct ContentView: View {
             cardOffset  = flyTarget
             cardOpacity = 0
         } completion: {
-            // Apply action before advancing so currentPhotoIndex is still valid
-            if let dir = committedDirection, let action = assignments[dir] {
-                applyAction(action)
-            }
-            advancePhoto()
+            // apply() also advances to the next photo
+            sorter.apply(committedDirection.flatMap { assignment(for: $0) } ?? .skip)
             cardOffset  = .zero
             cardScale   = 1.0
             scaleAnchor = .center
@@ -928,6 +628,30 @@ struct ContentView: View {
         }
         .padding(4)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - Saved setups
+
+    private var setupMenu: some View {
+        Menu {
+            Button("New Setup", systemImage: "plus") {
+                config.switchTo(nil)
+            }
+            .disabled(config.bindings.isEmpty)
+            if !config.recent.isEmpty {
+                Section("Recent Setups") {
+                    ForEach(config.recent) { saved in
+                        Button(saved.summary) { config.switchTo(saved) }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        }
     }
 
     // MARK: - Swipe HUD
@@ -995,3 +719,4 @@ struct ContentView: View {
 #Preview {
     ContentView()
 }
+#endif
