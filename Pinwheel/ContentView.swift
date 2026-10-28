@@ -145,7 +145,7 @@ struct PhotoCardView: View {
     let offset: CGSize
     let tintColor: Color
     let certainty: CGFloat
-    let cardWidth: CGFloat
+    let cardSize: CGSize
     let scale: CGFloat
     let scaleAnchor: UnitPoint
     let showBorder: Bool
@@ -155,7 +155,6 @@ struct PhotoCardView: View {
     // Remove albumNames parameter (and the call-site fetch) when hiding sorted photos is implemented.
     let albumNames: [String]
 
-    private var cardHeight: CGFloat { cardWidth * 1.35 }
     private var rotation: Double { Double(offset.width) / 26.0 }
 
     var body: some View {
@@ -173,7 +172,7 @@ struct PhotoCardView: View {
                     )
             }
         }
-        .frame(width: cardWidth, height: cardHeight)
+        .frame(width: cardSize.width, height: cardSize.height)
         .clipped()
         .overlay(tintColor.opacity(Double(certainty) * 0.38))
         .overlay(alignment: .bottomLeading) {
@@ -250,18 +249,36 @@ struct WedgeShape: Shape {
 /// Sizes and system hooks that differ between the iPhone and a Mac window.
 enum PlatformLayout {
     #if os(macOS)
-    static let photoTargetSize = CGSize(width: 1400, height: 1890)
+    static let photoTargetSize = CGSize(width: 2000, height: 2000)
     static let topInset: CGFloat = 16
+    static let bottomInset: CGFloat = 20
     static let idleHint = "Drag the photo or press a key"
 
-    // Keep the card short enough that the wedges stay visible in a landscape window
-    static func cardWidth(in size: CGSize) -> CGFloat {
-        min(size.width * 0.88, size.height * 0.62 / 1.35)
+    // Leave room around the card for the wedge labels and the controls
+    static func cardBox(in size: CGSize) -> CGSize {
+        CGSize(width:  min(size.width * 0.7, size.width - 300),
+               height: min(size.height * 0.55, size.height - 300))
     }
 
-    // Push labels out past the card's edges so they stay readable while sorting
-    static func labelDistance(in size: CGSize) -> CGFloat {
-        max(150, min(size.width, size.height) * 0.38)
+    // Labels sit just past the card's edge along their wedge's ray (or at a
+    // fixed radius when there's no card). The card is padded by half a label
+    // (~110×50) plus a gap so labels clear its corners, and labels stay
+    // inside the window and clear of the top controls and bottom HUD.
+    static func labelDistance(in size: CGSize, angle: Double, card: CGSize?) -> CGFloat {
+        let wanted = card.map {
+            rayExit(halfSize: CGSize(width: $0.width / 2 + 67, height: $0.height / 2 + 37), angle: angle)
+        } ?? max(150, min(size.width, size.height) * 0.38)
+        let limit = rayExit(halfSize: CGSize(width: size.width / 2 - 70, height: size.height / 2 - 110), angle: angle)
+        return min(wanted, limit)
+    }
+
+    /// Distance from the center of a rectangle to its edge along `angle` (degrees).
+    private static func rayExit(halfSize: CGSize, angle: Double) -> CGFloat {
+        let rad = angle * .pi / 180
+        let dx = abs(cos(rad)), dy = abs(sin(rad))
+        let tx = dx > 0.0001 ? halfSize.width  / dx : .infinity
+        let ty = dy > 0.0001 ? halfSize.height / dy : .infinity
+        return min(tx, ty)
     }
 
     static func openPhotoSettings() {
@@ -270,13 +287,18 @@ enum PlatformLayout {
         }
     }
     #else
-    static let photoTargetSize = CGSize(width: 700, height: 945)
+    static let photoTargetSize = CGSize(width: 1200, height: 1200)
     static let topInset: CGFloat = 56
+    static let bottomInset: CGFloat = 48
     static let idleHint = "Swipe anywhere"
 
-    static func cardWidth(in size: CGSize) -> CGFloat { size.width * 0.88 }
+    // The original portrait card is now the largest a photo can grow to
+    static func cardBox(in size: CGSize) -> CGSize {
+        CGSize(width: size.width * 0.88, height: size.width * 0.88 * 1.35)
+    }
 
-    static func labelDistance(in size: CGSize) -> CGFloat { 150 }
+    // Labels stay at a fixed radius; the card covers them while sorting
+    static func labelDistance(in size: CGSize, angle: Double, card: CGSize?) -> CGFloat { 150 }
 
     static func openPhotoSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -284,6 +306,18 @@ enum PlatformLayout {
         }
     }
     #endif
+}
+
+extension PlatformLayout {
+    /// The largest card with the photo's own proportions that fits the box,
+    /// so nothing gets cropped.
+    static func cardSize(in size: CGSize, aspect: CGFloat) -> CGSize {
+        let box = cardBox(in: size)
+        guard aspect > 0 else { return box }
+        return aspect > box.width / box.height
+            ? CGSize(width: box.width, height: box.width / aspect)
+            : CGSize(width: box.height * aspect, height: box.height)
+    }
 }
 
 // MARK: - App Mode
@@ -313,7 +347,7 @@ struct ContentView: View {
     @State private var angleDegrees: Double = 0
 
     // MARK: Swipe mode — photo card
-    @State private var sorter = PhotoSorter(targetSize: PlatformLayout.photoTargetSize, contentMode: .aspectFill)
+    @State private var sorter = PhotoSorter(targetSize: PlatformLayout.photoTargetSize, contentMode: .aspectFit)
     @State private var cardOffset: CGSize = .zero
     @State private var cardScale: CGFloat = 1.0
     @State private var cardOpacity: Double = 1.0
@@ -339,6 +373,7 @@ struct ContentView: View {
         GeometryReader { geo in
             let center = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
             let radius = sqrt(pow(geo.size.width, 2) + pow(geo.size.height, 2))
+            let cardSize = PlatformLayout.cardSize(in: geo.size, aspect: sorter.currentAspect)
 
             ZStack {
                 // --- Wedges (both modes) ---
@@ -393,7 +428,10 @@ struct ContentView: View {
                 // --- Wedge labels (both modes; non-interactive in swipe mode) ---
                 ForEach(SwipeDirection.allCases, id: \.self) { dir in
                     wedgeLabel(for: dir, center: center,
-                               distance: PlatformLayout.labelDistance(in: geo.size))
+                               distance: PlatformLayout.labelDistance(
+                                   in: geo.size, angle: dir.midAngle,
+                                   card: mode == .swipe ? cardSize : nil))
+                        .animation(.easeOut(duration: 0.2), value: cardSize)
                 }
 
                 // --- Swipe mode: photo card + gesture ---
@@ -403,7 +441,7 @@ struct ContentView: View {
                         offset:      cardOffset,
                         tintColor:   activeDirection?.color ?? .clear,
                         certainty:   certainty,
-                        cardWidth:   PlatformLayout.cardWidth(in: geo.size),
+                        cardSize:    cardSize,
                         scale:       cardScale,
                         scaleAnchor: scaleAnchor,
                         showBorder:         certainty >= commitThreshold && activeDirection != nil,
@@ -428,8 +466,8 @@ struct ContentView: View {
                                     activeDirection = tracker.direction.flatMap { effectiveDirection(for: $0) }
 
                                     // Compute UnitPoint anchor from where the finger first touched the card
-                                    let cardW = PlatformLayout.cardWidth(in: geo.size)
-                                    let cardH = cardW * 1.35
+                                    let cardW = cardSize.width
+                                    let cardH = cardSize.height
                                     let ox = value.startLocation.x - (geo.size.width  - cardW) / 2
                                     let oy = value.startLocation.y - (geo.size.height - cardH) / 2
                                     scaleAnchor = UnitPoint(
@@ -485,7 +523,7 @@ struct ContentView: View {
                     Spacer()
                     if mode == .swipe {
                         swipeHUD
-                            .padding(.bottom, 48)
+                            .padding(.bottom, PlatformLayout.bottomInset)
                     }
                     #if os(macOS)
                     if mode == .assign {

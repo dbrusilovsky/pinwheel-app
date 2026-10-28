@@ -32,6 +32,8 @@ final class PhotoSorter {
 
     private(set) var currentImage: PlatformImage? = nil
     private(set) var currentAlbums: [String] = []
+    /// Width ÷ height of the current photo, known before its image finishes loading
+    private(set) var currentAspect: CGFloat = 3.0 / 4.0
     private(set) var currentIndex: Int = 0
     private(set) var lastError: String? = nil
 
@@ -100,6 +102,9 @@ final class PhotoSorter {
         guard let asset = currentAsset else { return }
         let id = asset.localIdentifier
         UserDefaults.standard.set(id, forKey: positionKey)
+        if asset.pixelWidth > 0, asset.pixelHeight > 0 {
+            currentAspect = CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
+        }
         fetchAlbumMemberships(for: asset)
 
         let opts = PHImageRequestOptions()
