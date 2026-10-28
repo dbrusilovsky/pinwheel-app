@@ -325,6 +325,7 @@ extension PlatformLayout {
 enum AppMode: String, CaseIterable {
     case assign = "Assign"
     case swipe  = "Swipe"
+    case bursts = "Bursts"
 }
 
 // MARK: - Content View
@@ -353,6 +354,9 @@ struct ContentView: View {
     @State private var cardOpacity: Double = 1.0
     @State private var isFlyingOff: Bool = false
     @State private var scaleAnchor: UnitPoint = .center
+
+    // MARK: Bursts tab (experimental)
+    @State private var burstLab = BurstLab()
 
     #if os(macOS)
     // MARK: Keyboard (macOS)
@@ -501,6 +505,13 @@ struct ContentView: View {
                         )
                 }
 
+                // --- Bursts tab: covers the pinwheel with the Burst Lab ---
+                if mode == .bursts {
+                    Color(white: 0.08)
+                    BurstLabView(lab: burstLab)
+                        .padding(.top, PlatformLayout.topInset + 64)
+                }
+
                 #if os(macOS)
                 // The title bar is hidden, so give the window a strip to drag it by
                 Color.clear
@@ -642,7 +653,7 @@ struct ContentView: View {
 
     private func wedgeOpacity(for dir: SwipeDirection) -> CGFloat {
         switch mode {
-        case .assign:
+        case .assign, .bursts:
             return baseOpacity
         case .swipe:
             guard let active = activeDirection else { return baseOpacity }
@@ -718,6 +729,7 @@ struct ContentView: View {
     private func handleKey(_ press: KeyPress) -> KeyPress.Result {
         // Leave ⌘/⌃/⌥ shortcuts to the menus and buttons
         guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
+        guard mode != .bursts else { return .ignored }
         let dir = keyMap.direction(for: press.characters.lowercased())
 
         if mode == .assign {
@@ -819,7 +831,7 @@ struct ContentView: View {
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(mode == m ? .white : Color.white.opacity(0.5))
                         .padding(.vertical, 8)
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, 16)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
                                 .fill(mode == m ? Color.white.opacity(0.22) : Color.clear)

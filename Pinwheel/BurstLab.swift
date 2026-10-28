@@ -1,0 +1,464 @@
+import Foundation
+import Photos
+import Vision
+import ImageIO
+import Observation
+
+// MARK: - Models
+
+/// A proposed burst: consecutive photos taken close together that look alike.
+struct BurstCandidate: Identifiable {
+    let id: String
+    let assets: [PHAsset]
+    /// Largest feature-print distance between neighbors in the set
+    let maxDistance: Double
+
+    var start: Date? { assets.first?.creationDate }
+    var span: TimeInterval {
+        guard let first = assets.first?.creationDate, let last = assets.last?.creationDate else { return 0 }
+        return last.timeIntervalSince(first)
+    }
+}
+
+/// What happened at each step of turning a set into a burst.
+struct BurstReport {
+    let burstID: String
+    var exported = 0
+    /// Files whose rewritten metadata reads back with our burst ID
+    var idWritten = 0
+    /// Files that already carried an Apple maker note (iPhone photos)
+    var hadAppleMakerNote = 0
+    var makerNoteKeys: [String] = []
+    var importedIDs: [String] = []
+    /// Of the imported copies, how many Photos reports as part of a burst
+    var recognized = 0
+    var photosBurstIDs: [String] = []
+    var notes: [String] = []
+    var originalsMoved = false
+    var copiesDeleted = false
+
+    var worked: Bool {
+        !importedIDs.isEmpty && recognized == importedIDs.count && photosBurstIDs.count == 1
+    }
+}
+
+struct BurstTrial: Identifiable {
+    enum Status {
+        case working(String)
+        case done(BurstReport)
+        case failed(String)
+    }
+
+    let id: String
+    let assets: [PHAsset]
+    var status: Status
+}
+
+enum BurstLabError: LocalizedError {
+    case noOriginal
+    case unreadable(String)
+    case unwritable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noOriginal:          return "Couldn't find an original photo file to export."
+        case .unreadable(let f):   return "Couldn't read \(f) as an image."
+        case .unwritable(let f):   return "Couldn't write a rewritten copy of \(f)."
+        }
+    }
+}
+
+// MARK: - Burst Lab
+
+/// Experimental: finds photos that look like an unmarked burst and tries to
+/// turn a set into a real Photos burst by re-importing copies that share an
+/// Apple maker-note burst ID (the trick from bensmithett.com's article,
+/// done with ImageIO instead of exiftool).
+@Observable
+final class BurstLab {
+    static let albumTitle = "Pinwheel Burst Tests"
+
+    // MARK: Settings
+
+    var maxGap: TimeInterval = 60
+    /// Neighbors further apart than this (feature-print distance) split a set
+    var threshold: Double = 0.6
+
+    // MARK: Scan state
+
+    private(set) var isScanning = false
+    private(set) var hasScanned = false
+    private(set) var photosChecked = 0
+    private(set) var photosToCheck = 0
+    private(set) var scanError: String? = nil
+
+    private var clusters: [[PHAsset]] = []
+    /// Neighbor distances for each scanned cluster; filled in as the scan runs
+    private var clusterDistances: [[Double?]] = []
+    private var featurePrints: [String: FeaturePrintObservation] = [:]
+    private var scanTask: Task<Void, Never>? = nil
+
+    // MARK: Review state
+
+    private(set) var trials: [BurstTrial] = []
+    /// Asset IDs the user unticked, per candidate
+    private(set) var excluded: [String: Set<String>] = [:]
+    private var dismissed: Set<String>
+    private var triedAssetIDs: Set<String> = []
+
+    private let dismissedKey = "pinwheel.burstLab.dismissed"
+
+    init() {
+        dismissed = Set(UserDefaults.standard.stringArray(forKey: dismissedKey) ?? [])
+    }
+
+    var candidates: [BurstCandidate] {
+        var result: [BurstCandidate] = []
+        for (cluster, distances) in zip(clusters, clusterDistances) {
+            for run in BurstGrouping.similarRuns(distances: distances, threshold: threshold) where run.count >= 2 {
+                let assets = Array(cluster[run])
+                let id = "\(assets[0].localIdentifier)…\(assets[assets.count - 1].localIdentifier)"
+                guard !dismissed.contains(id),
+                      !assets.contains(where: { triedAssetIDs.contains($0.localIdentifier) }) else { continue }
+                let maxDistance = distances[run.lowerBound..<(run.upperBound - 1)].compactMap { $0 }.max() ?? 0
+                result.append(BurstCandidate(id: id, assets: assets, maxDistance: maxDistance))
+            }
+        }
+        return result
+    }
+
+    // MARK: Scanning
+
+    func scan() {
+        scanTask?.cancel()
+        scanTask = Task { await runScan() }
+    }
+
+    func cancelScan() {
+        scanTask?.cancel()
+    }
+
+    private func runScan() async {
+        isScanning = true
+        scanError = nil
+        defer { isScanning = false; hasScanned = true }
+
+        let opts = PHFetchOptions()
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let fetched = PHAsset.fetchAssets(with: .image, options: opts)
+
+        // Real bursts are already grouped, and screenshots taken together aren't bursts
+        var assets: [PHAsset] = []
+        var dates: [Date] = []
+        fetched.enumerateObjects { asset, _, _ in
+            guard let date = asset.creationDate,
+                  asset.burstIdentifier == nil,
+                  !asset.mediaSubtypes.contains(.photoScreenshot) else { return }
+            assets.append(asset)
+            dates.append(date)
+        }
+
+        // Newest first, so recent sets show up while older ones are still scanning
+        clusters = BurstGrouping.timeClusters(dates: dates, maxGap: maxGap)
+            .filter { $0.count >= 2 }
+            .reversed()
+            .map { Array(assets[$0]) }
+        clusterDistances = []
+        photosChecked = 0
+        photosToCheck = clusters.reduce(0) { $0 + $1.count }
+
+        for cluster in clusters {
+            if Task.isCancelled { return }
+            var distances: [Double?] = []
+            var previous = await featurePrint(for: cluster[0])
+            photosChecked += 1
+            for asset in cluster.dropFirst() {
+                if Task.isCancelled { return }
+                let current = await featurePrint(for: asset)
+                if let previous, let current {
+                    distances.append(try? previous.distance(to: current))
+                } else {
+                    distances.append(nil)
+                }
+                previous = current
+                photosChecked += 1
+            }
+            clusterDistances.append(distances)
+        }
+    }
+
+    private func featurePrint(for asset: PHAsset) async -> FeaturePrintObservation? {
+        if let cached = featurePrints[asset.localIdentifier] { return cached }
+        guard let image = await PhotoThumbnails.load(asset, side: 360)?.cgImageValue else { return nil }
+        let observation = try? await GenerateImageFeaturePrintRequest().perform(on: image)
+        featurePrints[asset.localIdentifier] = observation
+        return observation
+    }
+
+    // MARK: Reviewing
+
+    func isIncluded(_ asset: PHAsset, in candidate: BurstCandidate) -> Bool {
+        !(excluded[candidate.id]?.contains(asset.localIdentifier) ?? false)
+    }
+
+    func toggle(_ asset: PHAsset, in candidate: BurstCandidate) {
+        var set = excluded[candidate.id] ?? []
+        if set.contains(asset.localIdentifier) { set.remove(asset.localIdentifier) }
+        else { set.insert(asset.localIdentifier) }
+        excluded[candidate.id] = set
+    }
+
+    func selectedAssets(in candidate: BurstCandidate) -> [PHAsset] {
+        candidate.assets.filter { isIncluded($0, in: candidate) }
+    }
+
+    func dismiss(_ candidate: BurstCandidate) {
+        dismissed.insert(candidate.id)
+        UserDefaults.standard.set(Array(dismissed), forKey: dismissedKey)
+    }
+
+    // MARK: Burstifying
+
+    func burstify(_ candidate: BurstCandidate) {
+        let assets = selectedAssets(in: candidate)
+        guard assets.count >= 2 else { return }
+        triedAssetIDs.formUnion(assets.map(\.localIdentifier))
+        trials.insert(BurstTrial(id: UUID().uuidString, assets: assets, status: .working("Starting…")), at: 0)
+        let trialID = trials[0].id
+        Task { await runBurstify(trialID: trialID, assets: assets) }
+    }
+
+    private func update(_ trialID: String, _ status: BurstTrial.Status) {
+        guard let i = trials.firstIndex(where: { $0.id == trialID }) else { return }
+        trials[i].status = status
+    }
+
+    private func runBurstify(trialID: String, assets: [PHAsset]) async {
+        let burstID = UUID().uuidString
+        var report = BurstReport(burstID: burstID)
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "burstify/\(burstID)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            // 1. Export each original and rewrite its maker note with the shared burst ID
+            var rewritten: [(asset: PHAsset, url: URL)] = []
+            for (i, asset) in assets.enumerated() {
+                update(trialID, .working("Exporting and rewriting \(i + 1) of \(assets.count)…"))
+                guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) else {
+                    report.notes.append("Skipped a photo with no original file.")
+                    continue
+                }
+                let original = dir.appending(path: "original-\(i)-\(resource.originalFilename)")
+                try await PhotoThumbnails.writeOriginal(resource, to: original)
+                report.exported += 1
+
+                let copy = dir.appending(path: "\(i)-\(resource.originalFilename)")
+                let result = try BurstMetadata.rewrite(original, to: copy, burstID: burstID)
+                if result.hadAppleMakerNote { report.hadAppleMakerNote += 1 }
+                if result.idReadsBack { report.idWritten += 1 }
+                if report.makerNoteKeys.isEmpty { report.makerNoteKeys = result.makerNoteKeys }
+                rewritten.append((asset, copy))
+            }
+            if report.hadAppleMakerNote < report.exported {
+                report.notes.append("\(report.exported - report.hadAppleMakerNote) photo(s) had no Apple maker note; one was created from scratch.")
+            }
+
+            // 2. Import the copies as new photos, keeping each one's date and location
+            update(trialID, .working("Importing \(rewritten.count) copies into Photos…"))
+            report.importedIDs = try await importCopies(rewritten)
+
+            // 3. Ask Photos whether it treats the copies as one burst
+            check(&report)
+            update(trialID, .done(report))
+        } catch {
+            update(trialID, .failed(error.localizedDescription))
+        }
+    }
+
+    private func importCopies(_ files: [(asset: PHAsset, url: URL)]) async throws -> [String] {
+        let album = Self.fetchAlbum(titled: Self.albumTitle)
+        let created = IdentifierBox()
+        try await PHPhotoLibrary.shared().performChanges {
+            var placeholders: [PHObjectPlaceholder] = []
+            for (asset, url) in files {
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = url.lastPathComponent
+                request.addResource(with: .photo, fileURL: url, options: options)
+                request.creationDate = asset.creationDate
+                request.location = asset.location
+                if let placeholder = request.placeholderForCreatedAsset { placeholders.append(placeholder) }
+            }
+            created.ids = placeholders.map(\.localIdentifier)
+            if let album, let albumRequest = PHAssetCollectionChangeRequest(for: album) {
+                albumRequest.addAssets(placeholders as NSArray)
+            } else {
+                PHAssetCollectionChangeRequest
+                    .creationRequestForAssetCollection(withTitle: Self.albumTitle)
+                    .addAssets(placeholders as NSArray)
+            }
+        }
+        return created.ids
+    }
+
+    private func check(_ report: inout BurstReport) {
+        let opts = PHFetchOptions()
+        opts.includeAllBurstAssets = true
+        var recognized = 0
+        var burstIDs = Set<String>()
+        PHAsset.fetchAssets(withLocalIdentifiers: report.importedIDs, options: opts).enumerateObjects { asset, _, _ in
+            if let id = asset.burstIdentifier {
+                recognized += 1
+                burstIDs.insert(id)
+            }
+        }
+        report.recognized = recognized
+        report.photosBurstIDs = burstIDs.sorted()
+    }
+
+    /// Re-asks Photos about a finished trial, in case it groups the copies later.
+    func recheck(_ trial: BurstTrial) {
+        guard case .done(var report) = trial.status else { return }
+        check(&report)
+        update(trial.id, .done(report))
+    }
+
+    // MARK: Cleanup
+
+    /// Moves the original photos into the ForDeletion album, like the Delete action.
+    func moveOriginalsToForDeletion(_ trial: BurstTrial) {
+        guard case .done(var report) = trial.status else { return }
+        Task {
+            do {
+                let album = Self.fetchAlbum(titled: PhotoSorter.forDeletionTitle)
+                let assets = trial.assets
+                try await PHPhotoLibrary.shared().performChanges {
+                    if let album, let request = PHAssetCollectionChangeRequest(for: album) {
+                        request.addAssets(assets as NSArray)
+                    } else {
+                        PHAssetCollectionChangeRequest
+                            .creationRequestForAssetCollection(withTitle: PhotoSorter.forDeletionTitle)
+                            .addAssets(assets as NSArray)
+                    }
+                }
+                report.originalsMoved = true
+                update(trial.id, .done(report))
+            } catch {
+                report.notes.append("Moving originals failed: \(error.localizedDescription)")
+                update(trial.id, .done(report))
+            }
+        }
+    }
+
+    /// Deletes the imported test copies (Photos asks the user to confirm).
+    func deleteCopies(_ trial: BurstTrial) {
+        guard case .done(var report) = trial.status else { return }
+        let ids = report.importedIDs
+        Task {
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let opts = PHFetchOptions()
+                    opts.includeAllBurstAssets = true
+                    PHAssetChangeRequest.deleteAssets(PHAsset.fetchAssets(withLocalIdentifiers: ids, options: opts))
+                }
+                report.copiesDeleted = true
+                update(trial.id, .done(report))
+            } catch {
+                report.notes.append("Deleting copies failed: \(error.localizedDescription)")
+                update(trial.id, .done(report))
+            }
+        }
+    }
+
+    private static func fetchAlbum(titled title: String) -> PHAssetCollection? {
+        let opts = PHFetchOptions()
+        opts.predicate = NSPredicate(format: "title = %@", title)
+        return PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: opts).firstObject
+    }
+}
+
+/// Carries placeholder IDs out of a performChanges block.
+private final class IdentifierBox: @unchecked Sendable {
+    var ids: [String] = []
+}
+
+// MARK: - Burst Metadata
+
+nonisolated enum BurstMetadata {
+    /// Apple's maker-note key for the burst UUID that Photos groups by
+    static let burstKey = "11"
+
+    struct Result {
+        var hadAppleMakerNote: Bool
+        var idReadsBack: Bool
+        var makerNoteKeys: [String]
+    }
+
+    /// Copies the image at `source` to `destination` with `burstID` stored
+    /// under the Apple maker note's burst key, then reads it back to check.
+    static func rewrite(_ source: URL, to destination: URL, burstID: String) throws -> Result {
+        guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
+              let type = CGImageSourceGetType(image) else {
+            throw BurstLabError.unreadable(source.lastPathComponent)
+        }
+        var properties = (CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any]) ?? [:]
+        var makerNote = (properties[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]) ?? [:]
+        let hadMakerNote = !makerNote.isEmpty
+        let keys = makerNote.keys.map { "\($0)" }.sorted { (Int($0) ?? .max, $0) < (Int($1) ?? .max, $1) }
+
+        makerNote[burstKey] = burstID
+        properties[kCGImagePropertyMakerAppleDictionary] = makerNote
+        properties[kCGImageDestinationLossyCompressionQuality] = 0.95
+
+        guard let output = CGImageDestinationCreateWithURL(destination as CFURL, type, 1, nil) else {
+            throw BurstLabError.unwritable(source.lastPathComponent)
+        }
+        CGImageDestinationAddImageFromSource(output, image, 0, properties as CFDictionary)
+        guard CGImageDestinationFinalize(output) else {
+            throw BurstLabError.unwritable(source.lastPathComponent)
+        }
+
+        let readBack = CGImageSourceCreateWithURL(destination as CFURL, nil)
+            .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+        let backNote = readBack?[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]
+        let readsBack = backNote?.values.contains { ($0 as? String) == burstID } ?? false
+        return Result(hadAppleMakerNote: hadMakerNote, idReadsBack: readsBack, makerNoteKeys: keys)
+    }
+}
+
+// MARK: - Photo loading helpers
+
+enum PhotoThumbnails {
+    /// One high-quality thumbnail no larger than `side` points on its long edge.
+    static func load(_ asset: PHAsset, side: CGFloat) async -> PlatformImage? {
+        await withCheckedContinuation { continuation in
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .highQualityFormat  // exactly one callback
+            opts.resizeMode = .fast
+            opts.isNetworkAccessAllowed = true
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: side, height: side),
+                contentMode: .aspectFit,
+                options: opts
+            ) { image, _ in
+                continuation.resume(returning: image)
+            }
+        }
+    }
+
+    /// Writes a photo's original file to disk, downloading from iCloud if needed.
+    static func writeOriginal(_ resource: PHAssetResource, to url: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let opts = PHAssetResourceRequestOptions()
+            opts.isNetworkAccessAllowed = true
+            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: opts) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+    }
+}

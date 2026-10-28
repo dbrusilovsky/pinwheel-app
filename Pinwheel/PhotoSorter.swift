@@ -8,11 +8,17 @@ typealias PlatformImage = NSImage
 extension Image {
     init(platformImage: NSImage) { self.init(nsImage: platformImage) }
 }
+extension NSImage {
+    var cgImageValue: CGImage? { cgImage(forProposedRect: nil, context: nil, hints: nil) }
+}
 #else
 import UIKit
 typealias PlatformImage = UIImage
 extension Image {
     init(platformImage: UIImage) { self.init(uiImage: platformImage) }
+}
+extension UIImage {
+    var cgImageValue: CGImage? { cgImage }
 }
 #endif
 
