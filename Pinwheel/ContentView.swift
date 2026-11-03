@@ -594,7 +594,7 @@ struct ContentView: View {
                         modeToggle
                         if mode == .assign { setupMenu }
                         #if os(macOS)
-                        if mode == .swipe { undoButton }
+                        if mode == .swipe { undoButton; redoButton }
                         #endif
                     }
                     .padding(.top, PlatformLayout.topInset)
@@ -850,6 +850,8 @@ struct ContentView: View {
             case .downArrow:  review.commit(.keep, onComplete: finishReview)
             case .leftArrow:  withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: -1) }
             case .rightArrow: withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: 1) }
+            case .delete, .deleteForward:
+                              review.commit(.discard, onComplete: finishReview)
             case .escape:     closeReview()
             default:          break
             }
@@ -870,6 +872,11 @@ struct ContentView: View {
             return .handled
         case .leftArrow:
             undoSort()
+            return .handled
+        case .delete, .deleteForward:
+            guard sorter.count > 0 else { return .ignored }
+            // Straight to ForDeletion, whatever the wedges say; the card drops away
+            commitSwipe(translation: CGSize(width: 0, height: 200), action: .delete)
             return .handled
         default:
             break
@@ -897,6 +904,11 @@ struct ContentView: View {
         guard sorter.canUndo, !isFlyingOff, !showingReview else { return }
         sorter.undo()
     }
+
+    private func redoSort() {
+        guard sorter.canRedo, !isFlyingOff, !showingReview else { return }
+        sorter.redo()
+    }
     #endif
 
     // MARK: - Card scale
@@ -908,9 +920,11 @@ struct ContentView: View {
 
     // MARK: - Commit swipe
 
-    private func commitSwipe(translation: CGSize) {
+    /// Flies the card off along `translation` and applies the active
+    /// direction's action, or `action` when given (as for the Delete key).
+    private func commitSwipe(translation: CGSize, action: SortAction? = nil) {
         isFlyingOff = true
-        let committedDirection = activeDirection  // capture before animation clears it
+        let committedAction = action ?? activeDirection.flatMap { assignment(for: $0) } ?? .skip  // capture before animation clears it
         let dist = max(sqrt(translation.width * translation.width +
                             translation.height * translation.height), 1)
         let flyTarget = CGSize(
@@ -923,7 +937,7 @@ struct ContentView: View {
             cardOpacity = 0
         } completion: {
             // apply() also advances to the next photo
-            sorter.apply(committedDirection.flatMap { assignment(for: $0) } ?? .skip)
+            sorter.apply(committedAction)
             cardOffset  = .zero
             cardScale   = 1.0
             scaleAnchor = .center
@@ -988,6 +1002,17 @@ struct ContentView: View {
         .disabled(!sorter.canUndo)
         .opacity(sorter.canUndo ? 1 : 0.45)
         .help("Undo the last sort (⌘Z or ←)")
+    }
+
+    private var redoButton: some View {
+        Button { redoSort() } label: {
+            chromeIcon("arrow.uturn.forward")
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("z", modifiers: [.command, .shift])
+        .disabled(!sorter.canRedo)
+        .opacity(sorter.canRedo ? 1 : 0.45)
+        .help("Redo (⇧⌘Z)")
     }
     #endif
 

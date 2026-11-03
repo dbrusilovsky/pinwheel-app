@@ -124,7 +124,8 @@ final class BurstLab {
     /// Runs of `library` taken within `maxGap` of each other, newest first
     private var clusters: [Range<Int>] = []
     /// Neighbor distances for each scanned cluster; filled in as the scan runs
-    private var clusterDistances: [[Double?]] = [] { didSet { groupsVersion += 1 } }
+    /// Keyed by cluster number, since the scan starts wherever sorting left off
+    private var clusterDistances: [Int: [Double?]] = [:] { didSet { groupsVersion += 1 } }
     /// Where each photo sits in `library`, and which cluster it falls in
     private var libraryIndex: [String: Int] = [:]
     private var clusterOf: [Int: Int] = [:]
@@ -150,13 +151,14 @@ final class BurstLab {
     }
 
     var candidates: [BurstCandidate] {
-        clusterDistances.indices.flatMap(candidates(inCluster:))
+        clusters.indices.filter { clusterDistances[$0] != nil }.flatMap(candidates(inCluster:))
     }
 
     /// The candidates found in one scanned cluster
     private func candidates(inCluster k: Int) -> [BurstCandidate] {
         let cluster = clusters[k]
-        let proposed = BurstGrouping.similarRuns(distances: clusterDistances[k], threshold: threshold)
+        guard let distances = clusterDistances[k] else { return [] }
+        let proposed = BurstGrouping.similarRuns(distances: distances, threshold: threshold)
             .filter { $0.count >= 2 }
             .map { makeCandidate((cluster.lowerBound + $0.lowerBound)..<(cluster.lowerBound + $0.upperBound)) }
         // Split candidates are replaced, in place, by their halves (which may be split again)
@@ -174,7 +176,7 @@ final class BurstLab {
     func group(containing asset: PHAsset) -> [PHAsset]? {
         guard let index = libraryIndex[asset.localIdentifier], let k = clusterOf[index] else { return nil }
         // A batch the user grew can reach into the clusters on either side
-        for nearby in [k, k - 1, k + 1] where clusterDistances.indices.contains(nearby) {
+        for nearby in [k, k - 1, k + 1] where clusterDistances[nearby] != nil {
             for candidate in candidates(inCluster: nearby) {
                 let included = window(for: candidate).included
                 if included.count >= 2, included.contains(index) { return included.map { library[$0] } }
@@ -243,11 +245,12 @@ final class BurstLab {
         for (k, range) in clusters.enumerated() {
             for index in range { clusterOf[index] = k }
         }
-        clusterDistances = []
+        clusterDistances = [:]
         photosChecked = 0
         photosToCheck = clusters.reduce(0) { $0 + $1.count }
 
-        for range in clusters {
+        for k in scanOrder() {
+            let range = clusters[k]
             if Task.isCancelled { return }
             let cluster = Array(library[range])
             var distances: [Double?] = []
@@ -267,8 +270,18 @@ final class BurstLab {
             for (offset, distance) in distances.enumerated() {
                 if let distance { neighborDistances[range.lowerBound + offset] = distance }
             }
-            clusterDistances.append(distances)
+            clusterDistances[k] = distances
         }
+    }
+
+    /// Cluster numbers in the order to scan them: from where sorting left off
+    /// back through older photos (the way sorting goes), then the newer ones.
+    private func scanOrder() -> [Int] {
+        guard let id = UserDefaults.standard.string(forKey: PhotoSorter.positionKey),
+              let resumeDate = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject?.creationDate,
+              let start = clusters.firstIndex(where: { (library[$0.lowerBound].creationDate ?? .distantPast) <= resumeDate })
+        else { return Array(clusters.indices) }
+        return Array(start..<clusters.count) + Array(0..<start)
     }
 
     private func featurePrint(for asset: PHAsset) async -> FeaturePrintObservation? {

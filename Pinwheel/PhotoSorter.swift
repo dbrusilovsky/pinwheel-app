@@ -64,6 +64,7 @@ final class PhotoSorter {
     var count: Int { result?.count ?? 0 }
     var isLoaded: Bool { result != nil }
     var canUndo: Bool { !history.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
     /// True when the card stands for several photos at once
     var showsCluster: Bool { (cluster?.remaining.count ?? 0) >= 2 }
 
@@ -73,10 +74,14 @@ final class PhotoSorter {
     private var result: PHFetchResult<PHAsset>? = nil
     private var forDeletionAlbum: PHAssetCollection? = nil
     private var history: [Step] = []
+    /// Steps undone since the last new action, most recent last
+    private var redoStack: [Step] = []
     /// Photos already sorted as part of a cluster, skipped when moving on
     private var consumed: Set<String> = []
 
     private struct Step {
+        enum Kind { case sort, discard }
+        let kind: Kind
         let index: Int
         let assets: [PHAsset]
         let action: SortAction
@@ -87,7 +92,7 @@ final class PhotoSorter {
     private let targetSize: CGSize
     private let contentMode: PHImageContentMode
     // Where the last session left off, so sorting resumes on the same photo
-    private let positionKey = "pinwheel.lastAssetID"
+    static let positionKey = "pinwheel.lastAssetID"
 
     init(targetSize: CGSize, contentMode: PHImageContentMode) {
         self.targetSize = targetSize
@@ -131,7 +136,7 @@ final class PhotoSorter {
         let fetched = PHAsset.fetchAssets(with: .image, options: opts)
         result = fetched
         currentIndex = 0
-        if let id = UserDefaults.standard.string(forKey: positionKey),
+        if let id = UserDefaults.standard.string(forKey: PhotoSorter.positionKey),
            let saved = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject {
             let idx = fetched.index(of: saved)
             if idx != NSNotFound { currentIndex = idx }
@@ -144,7 +149,7 @@ final class PhotoSorter {
         currentImage = nil
         currentAlbums = []
         guard let current = currentAsset else { return }
-        UserDefaults.standard.set(current.localIdentifier, forKey: positionKey)
+        UserDefaults.standard.set(current.localIdentifier, forKey: PhotoSorter.positionKey)
         if cluster == nil { cluster = lookUpCluster(for: current) }
         guard let asset = displayAsset else { return }
         let id = asset.localIdentifier
@@ -215,10 +220,15 @@ final class PhotoSorter {
     /// Sends the photos marked during review to ForDeletion. The rest stay
     /// in the cluster; if none are left, sorting moves on.
     func discard(_ assets: [PHAsset]) {
+        redoStack = []
+        record(discarding: assets)
+    }
+
+    private func record(discarding assets: [PHAsset]) {
         guard let before = cluster, !assets.isEmpty else { return }
         let ids = Set(assets.map(\.localIdentifier))
         perform(.delete, on: assets, undoing: false)
-        history.append(Step(index: currentIndex, assets: assets, action: .delete, cluster: before))
+        history.append(Step(kind: .discard, index: currentIndex, assets: assets, action: .delete, cluster: before))
         cluster?.remaining.removeAll { ids.contains($0.localIdentifier) }
         if cluster?.remaining.isEmpty == true { advance() } else { loadCurrentPhoto() }
     }
@@ -247,16 +257,33 @@ final class PhotoSorter {
     /// Applies `action` to the current photo (or every photo left in its
     /// cluster) and moves to the next one.
     func apply(_ action: SortAction) {
+        redoStack = []
+        record(action)
+    }
+
+    private func record(_ action: SortAction) {
         guard let current = currentAsset else { return }
         let assets = cluster?.remaining ?? [current]
         perform(action, on: assets, undoing: false)
-        history.append(Step(index: currentIndex, assets: assets, action: action, cluster: cluster))
+        history.append(Step(kind: .sort, index: currentIndex, assets: assets, action: action, cluster: cluster))
         advance()
+    }
+
+    /// Re-applies the most recently undone step.
+    func redo() {
+        guard let step = redoStack.popLast() else { return }
+        currentIndex = step.index
+        cluster = step.cluster
+        switch step.kind {
+        case .sort:    record(step.action)
+        case .discard: record(discarding: step.assets)
+        }
     }
 
     /// Reverts the most recent action and returns to that photo or cluster.
     func undo() {
         guard let last = history.popLast() else { return }
+        redoStack.append(last)
         perform(last.action, on: last.assets, undoing: true)
         currentIndex = last.index
         cluster = last.cluster
