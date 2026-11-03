@@ -102,7 +102,11 @@ struct AlbumPickerView: View {
             onSelect(action)
             dismiss()
         } label: {
-            Label(action.label, systemImage: action.icon).foregroundColor(.primary)
+            Label(action.label, systemImage: action.icon)
+                .foregroundColor(.primary)
+                // The whole row is clickable, not just the text
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -114,10 +118,13 @@ struct AlbumPickerView: View {
                 onSelect(.addToAlbum(id: album.localIdentifier, title: album.localizedTitle ?? "Untitled"))
                 dismiss()
             } label: {
-                Text(album.localizedTitle ?? "Untitled").foregroundColor(.primary)
+                Text(album.localizedTitle ?? "Untitled")
+                    .foregroundColor(.primary)
+                    // Everything up to the hide button is clickable
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Spacer()
             Button {
                 var ids = hiddenIDs
                 if isHidden { ids.remove(album.localIdentifier) }
