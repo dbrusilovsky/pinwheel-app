@@ -63,8 +63,8 @@ final class ClusterReview {
 
 // MARK: - Review Carousel
 
-/// Overlay for going through a cluster one photo at a time: swipe sideways
-/// to browse, down to keep, up to discard.
+/// Overlay for going through a cluster one photo at a time: swipe
+/// up and down to browse, right to keep, left to discard.
 struct ClusterReviewView: View {
     let review: ClusterReview
     let onFinish: () -> Void
@@ -73,16 +73,16 @@ struct ClusterReviewView: View {
     @State private var drag: CGSize = .zero
     @State private var axis: Axis? = nil
 
-    // How far a vertical drag must go to count as a mark
-    private let markDistance: CGFloat = 110
+    // How far a sideways drag must go to count as a mark
+    private let markDistance: CGFloat = 120
 
-    private var verticalPull: CGFloat { axis == .vertical ? drag.height : 0 }
-    /// -1 (all the way to Discard) … 1 (all the way to Keep)
-    private var pull: CGFloat { max(-1, min(1, verticalPull / markDistance)) }
+    private var sidewaysPull: CGFloat { axis == .horizontal ? drag.width : 0 }
+    /// -1 (all the way to Discard, left) … 1 (all the way to Keep, right)
+    private var pull: CGFloat { max(-1, min(1, sidewaysPull / markDistance)) }
 
     var body: some View {
         GeometryReader { geo in
-            let photoBox = CGSize(width: geo.size.width * 0.62, height: geo.size.height * 0.56)
+            let photoBox = CGSize(width: geo.size.width * 0.6, height: geo.size.height * 0.5)
 
             ZStack {
                 Rectangle()
@@ -91,15 +91,16 @@ struct ClusterReviewView: View {
                     .ignoresSafeArea()
                     .onTapGesture { }  // don't let taps reach the pinwheel
 
-                VStack(spacing: 0) {
+                carousel(box: photoBox, height: geo.size.height)
+                    .gesture(dragGesture)
+
+                HStack(spacing: 0) {
                     band(.discard, strength: max(0, -pull))
                     Spacer(minLength: 0)
                     band(.keep, strength: max(0, pull))
                 }
                 .ignoresSafeArea()
-
-                carousel(box: photoBox, width: geo.size.width)
-                    .gesture(dragGesture)
+                .allowsHitTesting(false)
 
                 VStack {
                     header
@@ -108,7 +109,7 @@ struct ClusterReviewView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, PlatformLayout.topInset + 70)
-                .padding(.bottom, PlatformLayout.bottomInset + 70)
+                .padding(.bottom, PlatformLayout.bottomInset + 10)
             }
         }
         .transition(.opacity)
@@ -116,26 +117,26 @@ struct ClusterReviewView: View {
 
     // MARK: Bands
 
-    /// The Discard (top) and Keep (bottom) targets; they light up as a drag nears them.
+    /// The Discard (left) and Keep (right) targets; they light up as a drag nears them.
     private func band(_ mark: ClusterReview.Mark, strength: CGFloat) -> some View {
         let color = mark == .keep ? Color.green : Color.red
         let committed = strength >= 1
-        return HStack(spacing: 10) {
-            Image(systemName: mark == .keep ? "arrow.down" : "arrow.up")
+        return VStack(spacing: 8) {
             Image(systemName: mark == .keep ? "checkmark.circle.fill" : "trash.fill")
+                .font(.system(size: 26, weight: .bold))
             Text(mark == .keep ? "Keep" : "Discard")
+            Image(systemName: mark == .keep ? "arrow.right" : "arrow.left")
         }
-        .font(.system(size: 17, weight: .bold, design: .rounded))
+        .font(.system(size: 16, weight: .bold, design: .rounded))
         .foregroundColor(.white.opacity(0.55 + 0.45 * strength))
         .scaleEffect(committed ? 1.12 : 1)
-        .frame(maxWidth: .infinity)
-        .frame(height: 64)
-        .padding(mark == .keep ? .bottom : .top, mark == .keep ? 10 : PlatformLayout.topInset + 4)
+        .frame(width: 96)
+        .frame(maxHeight: .infinity)
         .background(
             LinearGradient(
                 colors: [color.opacity(0.25 + 0.55 * strength), color.opacity(0)],
-                startPoint: mark == .keep ? .bottom : .top,
-                endPoint: mark == .keep ? .top : .bottom
+                startPoint: mark == .keep ? .trailing : .leading,
+                endPoint: mark == .keep ? .leading : .trailing
             )
         )
         .animation(.easeOut(duration: 0.12), value: committed)
@@ -143,9 +144,9 @@ struct ClusterReviewView: View {
 
     // MARK: Carousel
 
-    private func carousel(box: CGSize, width: CGFloat) -> some View {
-        let spacing = box.width * 0.78
-        let horizontal = axis == .horizontal ? drag.width : 0
+    private func carousel(box: CGSize, height: CGFloat) -> some View {
+        let spacing = box.height * 0.82
+        let vertical = axis == .vertical ? drag.height : 0
         return ZStack {
             ForEach(Array(review.assets.enumerated()), id: \.element.localIdentifier) { i, asset in
                 let offset = CGFloat(i - review.index)
@@ -153,13 +154,14 @@ struct ClusterReviewView: View {
                     let isCurrent = i == review.index
                     let isFlying = review.flying?.id == asset.localIdentifier
                     ReviewPhoto(asset: asset, box: box, mark: review.mark(of: asset), pull: isCurrent ? pull : 0)
-                        .scaleEffect(isCurrent ? 1 - 0.12 * abs(pull) : 0.78)
-                        .opacity(isFlying ? 0 : (isCurrent ? 1 : 0.5))
+                        .scaleEffect(isCurrent ? 1 - 0.1 * abs(pull) : 0.7)
+                        .rotationEffect(.degrees(isCurrent ? Double(pull) * 6 : 0))
+                        .opacity(isFlying ? 0 : (isCurrent ? 1 : 0.4))
                         .offset(
-                            x: offset * spacing + horizontal,
-                            y: isFlying
-                                ? (review.flying?.mark == .keep ? box.height : -box.height)
-                                : (isCurrent ? verticalPull : 0)
+                            x: isFlying
+                                ? (review.flying?.mark == .keep ? box.width : -box.width)
+                                : (isCurrent ? sidewaysPull : 0),
+                            y: offset * spacing + vertical
                         )
                         .zIndex(isCurrent ? 1 : 0)
                         .onTapGesture {
@@ -169,7 +171,8 @@ struct ClusterReviewView: View {
                 }
             }
         }
-        .frame(width: width)
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
     }
 
@@ -186,14 +189,14 @@ struct ClusterReviewView: View {
             .onEnded { value in
                 let ended = axis
                 axis = nil
-                if ended == .vertical, abs(value.translation.height) >= markDistance {
+                if ended == .horizontal, abs(value.translation.width) >= markDistance {
                     drag = .zero
-                    review.commit(value.translation.height > 0 ? .keep : .discard, onComplete: onFinish)
+                    review.commit(value.translation.width > 0 ? .keep : .discard, onComplete: onFinish)
                     return
                 }
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    if ended == .horizontal, abs(value.predictedEndTranslation.width) > 80 {
-                        review.move(by: value.predictedEndTranslation.width < 0 ? 1 : -1)
+                    if ended == .vertical, abs(value.predictedEndTranslation.height) > 80 {
+                        review.move(by: value.predictedEndTranslation.height < 0 ? 1 : -1)
                     }
                     drag = .zero
                 }

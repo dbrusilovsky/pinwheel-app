@@ -145,4 +145,56 @@ struct KeyCaptureSheet: View {
         }
     }
 }
+
+// MARK: - Key Monitor
+
+/// The keys the sorter cares about besides the letter keys.
+enum PressedKey {
+    case up, down, left, right, space, enter, delete, escape, other
+
+    init(keyCode: UInt16) {
+        switch keyCode {
+        case 126:     self = .up
+        case 125:     self = .down
+        case 123:     self = .left
+        case 124:     self = .right
+        case 49:      self = .space
+        case 36, 76:  self = .enter
+        case 51, 117: self = .delete
+        case 53:      self = .escape
+        default:      self = .other
+        }
+    }
+}
+
+extension View {
+    /// Hands key presses in this view's window to `handler`, whichever control
+    /// has focus. A press the handler returns true for goes no further. Sheets
+    /// and text fields keep their keys.
+    func onWindowKeyDown(_ handler: @escaping (NSEvent) -> Bool) -> some View {
+        modifier(WindowKeyMonitor(handler: handler))
+    }
+}
+
+private struct WindowKeyMonitor: ViewModifier {
+    let handler: (NSEvent) -> Bool
+    @State private var monitor: Any? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard monitor == nil else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    guard let window = event.window,
+                          window.sheetParent == nil, window.attachedSheet == nil,
+                          !(window.firstResponder is NSText) else { return event }
+                    return handler(event) ? nil : event
+                }
+            }
+            .onDisappear {
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                monitor = nil
+            }
+    }
+}
 #endif

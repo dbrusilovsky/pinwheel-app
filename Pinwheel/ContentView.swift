@@ -158,6 +158,8 @@ struct PhotoCardView: View {
     var stack: [PHAsset] = []
     /// How many photos the card stands for (shown when more than one)
     var clusterCount: Int = 1
+    /// Explains what a cluster card is; shown when one first appears
+    var showClusterHint: Bool = false
 
     private var rotation: Double { Double(offset.width) / 26.0 }
 
@@ -202,6 +204,7 @@ struct PhotoCardView: View {
                 .animation(.easeOut(duration: 0.12), value: showBorder)
         )
         .overlay(alignment: .topTrailing) { clusterBadge }
+        .overlay { clusterHint }
         .background { stackBehind }
         .overlay {
             if let label = pendingActionLabel {
@@ -227,6 +230,40 @@ struct PhotoCardView: View {
         .scaleEffect(scale, anchor: scaleAnchor)
         .rotationEffect(.degrees(rotation))
         .offset(offset)
+    }
+
+    @ViewBuilder
+    private var clusterHint: some View {
+        if showClusterHint, clusterCount > 1 {
+            VStack(spacing: 10) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 28, weight: .semibold))
+                Text("\(clusterCount) similar photos")
+                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                VStack(alignment: .leading, spacing: 6) {
+                    #if os(macOS)
+                    hintRow("arrow.up.and.down.and.arrow.left.and.right", "Drag or press a key to sort them all")
+                    hintRow("cursorarrow.click", "Click or press ↩ to go through them")
+                    #else
+                    hintRow("hand.draw", "Swipe to sort them all")
+                    hintRow("hand.tap", "Tap to go through them")
+                    #endif
+                }
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 18)
+            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 16))
+            .padding(16)
+            // Gets out of the way as soon as the card moves
+            .opacity(1 - min(Double(certainty) * 4, 1))
+            .transition(.opacity)
+        }
+    }
+
+    private func hintRow(_ icon: String, _ text: String) -> some View {
+        Label(text, systemImage: icon)
+            .font(.system(size: 13, weight: .medium, design: .rounded))
     }
 
     @ViewBuilder
@@ -416,12 +453,13 @@ struct ContentView: View {
     /// Keep/discard marks for the current cluster, kept if the carousel is closed early
     @State private var review: ClusterReview? = nil
     @State private var showingReview = false
+    /// The cluster whose instructions are showing over its card
+    @State private var hintedCluster: [String]? = nil
 
     #if os(macOS)
     // MARK: Keyboard (macOS)
     @State private var keyMap = KeyMap()
     @State private var keyEditingDirection: SwipeDirection? = nil
-    @FocusState private var keyboardFocused: Bool
     #endif
 
     // Temporary: remove this line when hiding sorted photos is implemented
@@ -512,7 +550,8 @@ struct ContentView: View {
                         pendingActionIcon:  activeDirection.flatMap { assignment(for: $0) }?.icon,
                         albumNames:         showAlbumMembership ? sorter.currentAlbums : [],
                         stack:              sorter.showsCluster ? (sorter.cluster?.remaining.dropLast().reversed() ?? []) : [],
-                        clusterCount:       sorter.showsCluster ? sorter.cluster?.remaining.count ?? 1 : 1
+                        clusterCount:       sorter.showsCluster ? sorter.cluster?.remaining.count ?? 1 : 1,
+                        showClusterHint:    hintedCluster != nil && hintedCluster == clusterKey
                     )
                     .opacity(cardOpacity)
                     .allowsHitTesting(false)
@@ -629,17 +668,12 @@ struct ContentView: View {
         .ignoresSafeArea()
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 640)
-        .focusable()
-        .focusEffectDisabled()
-        .focused($keyboardFocused)
-        .onKeyPress(phases: .down) { press in handleKey(press) }
-        .onAppear { keyboardFocused = true }
-        // Sheets take focus; hand it back so keys keep working afterwards
-        .onChange(of: showingAlbumPicker) { _, showing in
-            if !showing { keyboardFocused = true }
-        }
-        .onChange(of: keyEditingDirection) { _, dir in
-            if dir == nil { keyboardFocused = true }
+        // Listen at the window, not through focus: clicking a button can
+        // take focus away from the pinwheel and silence the keys
+        .onWindowKeyDown { event in
+            handleKey(characters: event.charactersIgnoringModifiers ?? "",
+                      key: PressedKey(keyCode: event.keyCode),
+                      modifiers: event.modifierFlags)
         }
         .sheet(item: $keyEditingDirection) { dir in
             KeyCaptureSheet(
@@ -683,6 +717,15 @@ struct ContentView: View {
         // A scan (or a change in the Bursts tab) may have found the current photo's group
         .onChange(of: burstLab.groupsVersion) {
             if !showingReview { sorter.refreshCluster() }
+        }
+        // Explain each new cluster over its card for a few seconds
+        .onChange(of: clusterKey) { _, key in
+            withAnimation(.easeOut(duration: 0.25)) { hintedCluster = key }
+            guard let key else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard hintedCluster == key else { return }
+                withAnimation(.easeOut(duration: 0.4)) { hintedCluster = nil }
+            }
         }
     }
 
@@ -809,7 +852,14 @@ struct ContentView: View {
 
     // MARK: - Cluster review
 
+    /// Identifies the cluster on the card, if the card is showing one
+    private var clusterKey: [String]? {
+        guard sorter.showsCluster, let remaining = sorter.cluster?.remaining else { return nil }
+        return remaining.map(\.localIdentifier)
+    }
+
     private func openReview() {
+        hintedCluster = nil
         guard let remaining = sorter.cluster?.remaining, remaining.count >= 2 else { return }
         // Reopening the same cluster picks up where the user left off
         if review?.assets.map(\.localIdentifier) != remaining.map(\.localIdentifier) {
@@ -832,64 +882,64 @@ struct ContentView: View {
     #if os(macOS)
     // MARK: - Keyboard (macOS)
 
-    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+    /// Returns true when the press was used.
+    private func handleKey(characters: String, key: PressedKey, modifiers: NSEvent.ModifierFlags) -> Bool {
         // Leave ⌘/⌃/⌥ shortcuts to the menus and buttons
-        guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
-        guard mode != .bursts else { return .ignored }
-        let dir = keyMap.direction(for: press.characters.lowercased())
+        guard modifiers.isDisjoint(with: [.command, .control, .option]) else { return false }
+        guard mode != .bursts else { return false }
+        let dir = keyMap.direction(for: characters.lowercased())
 
         if mode == .assign {
-            guard let dir else { return .ignored }
+            guard let dir else { return false }
             handleAssignTap(direction: dir)
-            return .handled
+            return true
         }
 
         if showingReview, let review {
-            switch press.key {
-            case .upArrow:    review.commit(.discard, onComplete: finishReview)
-            case .downArrow:  review.commit(.keep, onComplete: finishReview)
-            case .leftArrow:  withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: -1) }
-            case .rightArrow: withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: 1) }
-            case .delete, .deleteForward:
-                              review.commit(.discard, onComplete: finishReview)
-            case .escape:     closeReview()
-            default:          break
+            let browse = Animation.spring(response: 0.35, dampingFraction: 0.85)
+            switch key {
+            case .up:           withAnimation(browse) { review.move(by: -1) }
+            case .down:         withAnimation(browse) { review.move(by: 1) }
+            case .left, .delete: review.commit(.discard, onComplete: finishReview)
+            case .right:        review.commit(.keep, onComplete: finishReview)
+            case .escape:       closeReview()
+            default:            break
             }
-            return .handled
+            return true
         }
 
         // Swallow presses while a card is moving so they don't stack up
-        guard !isFlyingOff, !isDragging else { return .handled }
+        guard !isFlyingOff, !isDragging else { return true }
 
-        switch press.key {
-        case .return where sorter.showsCluster:
+        switch key {
+        case .enter where sorter.showsCluster:
             openReview()
-            return .handled
-        case .space, .rightArrow:
-            guard sorter.count > 0 else { return .ignored }
+            return true
+        case .space, .right:
+            guard sorter.count > 0 else { return false }
             // No active direction, so commitSwipe applies .skip
             commitSwipe(translation: CGSize(width: 200, height: 0))
-            return .handled
-        case .leftArrow:
+            return true
+        case .left:
             undoSort()
-            return .handled
-        case .delete, .deleteForward:
-            guard sorter.count > 0 else { return .ignored }
+            return true
+        case .delete:
+            guard sorter.count > 0 else { return false }
             // Straight to ForDeletion, whatever the wedges say; the card drops away
             commitSwipe(translation: CGSize(width: 0, height: 200), action: .delete)
-            return .handled
+            return true
         default:
             break
         }
 
-        guard let dir else { return .ignored }
+        guard let dir else { return false }
         // Unlike a drag, a key never borrows a neighbor's action: an empty
         // wedge's key opens that wedge's picker instead
         guard assignment(for: dir) != nil else {
             handleAssignTap(direction: dir)
-            return .handled
+            return true
         }
-        guard sorter.count > 0 else { return .ignored }
+        guard sorter.count > 0 else { return false }
 
         // Light up the wedge as if the card had been dragged there
         let rad = dir.midAngle * .pi / 180
@@ -897,7 +947,7 @@ struct ContentView: View {
         certainty       = 1
         angleDegrees    = dir.midAngle
         commitSwipe(translation: CGSize(width: cos(rad) * 200, height: sin(rad) * 200))
-        return .handled
+        return true
     }
 
     private func undoSort() {
