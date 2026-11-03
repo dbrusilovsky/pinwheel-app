@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import CoreGraphics
 import Testing
 @testable import Pinwheel
 
@@ -211,5 +212,54 @@ struct BatchWindowSplitTests {
         w.tap(4)  // 3 and 4 left out; 2 still selected
         // Cutting before 3 leaves [2] | [3...7 with 3,4 out] → fine
         #expect(w.split(before: 3) != nil)
+    }
+}
+
+struct PhotoZoomTests {
+    private let frame = CGSize(width: 200, height: 100)
+
+    @Test func startsUnzoomed() {
+        #expect(!PhotoZoom().isZoomed)
+    }
+
+    @Test func zoomingAroundCenterDoesNotPan() {
+        var z = PhotoZoom()
+        z.setScale(3, in: frame)
+        #expect(z.scale == 3)
+        #expect(z.pan == .zero)
+    }
+
+    @Test func zoomKeepsThePinchPointInPlace() {
+        var z = PhotoZoom()
+        let point = CGPoint(x: 50, y: 20)
+        z.setScale(2, around: point, in: frame)
+        // The content point under the fingers maps back to the same spot
+        let content = CGPoint(x: (point.x - z.pan.width) / z.scale, y: (point.y - z.pan.height) / z.scale)
+        #expect(content.x * z.scale + z.pan.width == point.x)
+        #expect(content.y * z.scale + z.pan.height == point.y)
+        #expect(z.pan == CGSize(width: -50, height: -20))
+    }
+
+    @Test func scaleStaysInRange() {
+        var z = PhotoZoom()
+        z.setScale(0.3, in: frame)
+        #expect(z.scale == 1)
+        z.setScale(50, in: frame)
+        #expect(z.scale == PhotoZoom.maxScale)
+    }
+
+    @Test func panStopsAtTheEdges() {
+        var z = PhotoZoom()
+        z.setScale(2, in: frame)
+        z.setPan(CGSize(width: 1000, height: -1000), in: frame)
+        #expect(z.pan == CGSize(width: 100, height: -50))
+    }
+
+    @Test func zoomingBackOutPullsPanIn() {
+        var z = PhotoZoom()
+        z.setScale(3, in: frame)
+        z.setPan(CGSize(width: 200, height: 100), in: frame)
+        z.setScale(1, in: frame)
+        #expect(z.pan == .zero)
     }
 }

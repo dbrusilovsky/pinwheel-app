@@ -160,6 +160,8 @@ struct PhotoCardView: View {
     var clusterCount: Int = 1
     /// Explains what a cluster card is; shown when one first appears
     var showClusterHint: Bool = false
+    /// Pinch-zoom applied to the photo inside the card
+    var zoom = PhotoZoom()
 
     private var rotation: Double { Double(offset.width) / 26.0 }
 
@@ -169,6 +171,8 @@ struct PhotoCardView: View {
                 Image(platformImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .scaleEffect(zoom.scale)
+                    .offset(zoom.pan)
             } else {
                 Color(white: 0.18)
                     .overlay(
@@ -445,6 +449,18 @@ struct ContentView: View {
     @State private var isFlyingOff: Bool = false
     @State private var scaleAnchor: UnitPoint = .center
 
+    // MARK: Swipe mode — zoom
+    @State private var zoom = PhotoZoom()
+    /// Zoom when the current pinch began
+    @State private var zoomAtPinchStart: PhotoZoom? = nil
+    /// Pan when the current drag began, while zoomed
+    @State private var panAtDragStart: CGSize? = nil
+    /// A pinch happened during this touch, so its drag must not sort
+    @State private var pinchedThisTouch = false
+    @State private var dragInProgress = false
+    /// The card's size, for zooming from the keyboard
+    @State private var zoomFrame: CGSize = .zero
+
     // MARK: Bursts tab (experimental)
     @State private var burstLab = BurstLab()
     /// Keep/discard marks for the current cluster, kept if the carousel is closed early
@@ -545,7 +561,8 @@ struct ContentView: View {
                         albumNames:         showAlbumMembership ? sorter.currentAlbums : [],
                         stack:              sorter.showsCluster ? (sorter.cluster?.remaining.dropLast().reversed() ?? []) : [],
                         clusterCount:       sorter.showsCluster ? sorter.cluster?.remaining.count ?? 1 : 1,
-                        showClusterHint:    hintedCluster != nil && hintedCluster == clusterKey
+                        showClusterHint:    hintedCluster != nil && hintedCluster == clusterKey && !zoom.isZoomed,
+                        zoom:               zoom
                     )
                     .opacity(cardOpacity)
                     .allowsHitTesting(false)
@@ -556,6 +573,18 @@ struct ContentView: View {
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
                                     guard !isFlyingOff else { return }
+                                    dragInProgress = true
+                                    // Two fingers are zooming, not sorting
+                                    if pinchedThisTouch { return }
+                                    // Zoomed in, a drag looks around the photo instead of sorting it
+                                    if zoom.isZoomed {
+                                        let start = panAtDragStart ?? zoom.pan
+                                        panAtDragStart = start
+                                        zoom.setPan(CGSize(width: start.width + value.translation.width,
+                                                           height: start.height + value.translation.height),
+                                                    in: cardSize)
+                                        return
+                                    }
                                     isDragging   = true
                                     cardOffset   = value.translation
                                     tracker.update(translation: value.translation)
@@ -576,13 +605,20 @@ struct ContentView: View {
                                     updateCardScale(certainty: tracker.certainty)
                                 }
                                 .onEnded { _ in
+                                    dragInProgress = false
+                                    if pinchedThisTouch || panAtDragStart != nil || zoom.isZoomed {
+                                        pinchedThisTouch = false
+                                        panAtDragStart = nil
+                                        tracker.reset()
+                                        return
+                                    }
                                     isDragging = false
                                     let snap         = tracker.translation
                                     let snapCertainty = tracker.certainty
                                     let wasTap = tracker.distance < 6
                                     tracker.reset()
 
-                                    if wasTap, sorter.showsCluster, !isFlyingOff {
+                                    if wasTap, sorter.showsCluster, !isFlyingOff, !zoom.isZoomed {
                                         cardOffset = .zero
                                         cardScale = 1.0
                                         scaleAnchor = .center
@@ -603,6 +639,34 @@ struct ContentView: View {
                                     }
                                 }
                         )
+                        .simultaneousGesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    guard !isFlyingOff else { return }
+                                    if zoomAtPinchStart == nil {
+                                        zoomAtPinchStart = zoom
+                                        pinchedThisTouch = dragInProgress
+                                        cancelSortingDrag()
+                                    }
+                                    guard let start = zoomAtPinchStart else { return }
+                                    // Where the pinch began, from the card's center (the card sits at the window's center)
+                                    let point = CGPoint(x: value.startLocation.x - center.x,
+                                                        y: value.startLocation.y - center.y)
+                                    var next = start
+                                    next.setScale(start.scale * value.magnification, around: point, in: cardSize)
+                                    zoom = next
+                                }
+                                .onEnded { _ in
+                                    zoomAtPinchStart = nil
+                                    if !dragInProgress { pinchedThisTouch = false }
+                                    // Nearly back to normal size snaps all the way back
+                                    if zoom.scale < 1.08 { resetZoom() }
+                                }
+                        )
+                        .simultaneousGesture(
+                            TapGesture(count: 2).onEnded { if zoom.isZoomed { resetZoom() } }
+                        )
+                        .onChange(of: cardSize, initial: true) { _, size in zoomFrame = size }
                 }
 
                 // --- Bursts tab: covers the pinwheel with the Burst Lab ---
@@ -718,6 +782,11 @@ struct ContentView: View {
         }
         .onChange(of: mode) { _, newMode in
             if newMode == .swipe { initializePhotosIfNeeded() }
+        }
+        // Each photo starts unzoomed; zooming in fetches a sharper copy
+        .onChange(of: sorter.displayID) { zoom = PhotoZoom() }
+        .onChange(of: zoom.isZoomed) { _, zoomed in
+            if zoomed { sorter.loadDetail() }
         }
         // A scan (or a change in the Bursts tab) may have found the current photo's group
         .onChange(of: burstLab.groupsVersion) {
@@ -849,6 +918,36 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Zoom
+
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { zoom = PhotoZoom() }
+    }
+
+    /// Drops a sort that a pinch interrupted, springing the card back.
+    private func cancelSortingDrag() {
+        tracker.reset()
+        isDragging = false
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            cardOffset = .zero
+            cardScale  = 1.0
+            certainty  = 0
+            activeDirection = nil
+        }
+        scaleAnchor = .center
+    }
+
+    /// Zooms the card or the carousel photo by `factor` around its center (⌘+ / ⌘−).
+    private func zoomBy(_ factor: CGFloat) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            if showingReview, let review {
+                review.zoom(by: factor)
+            } else {
+                zoom.setScale(zoom.scale * factor, in: zoomFrame)
+            }
+        }
+    }
+
     // MARK: - Cluster review
 
     /// Identifies the cluster on the card, if the card is showing one
@@ -883,7 +982,18 @@ struct ContentView: View {
 
     /// Returns true when the press was used.
     private func handleKey(characters: String, key: PressedKey, modifiers: NSEvent.ModifierFlags) -> Bool {
-        // Leave ⌘/⌃/⌥ shortcuts to the menus and buttons
+        // ⌘+ / ⌘− / ⌘0 zoom the photo
+        if modifiers.contains(.command), mode == .swipe, !modifiers.contains(.control) {
+            switch characters {
+            case "=", "+": zoomBy(1.5); return true
+            case "-":      zoomBy(1 / 1.5); return true
+            case "0":
+                if showingReview { review?.resetZoom() } else { resetZoom() }
+                return true
+            default: break
+            }
+        }
+        // Leave other ⌘/⌃/⌥ shortcuts to the menus and buttons
         guard modifiers.isDisjoint(with: [.command, .control, .option]) else { return false }
         guard mode != .bursts else { return false }
         let dir = keyMap.direction(for: characters.lowercased())
@@ -901,7 +1011,8 @@ struct ContentView: View {
             case .down:         withAnimation(browse) { review.move(by: 1) }
             case .left, .delete: review.commit(.discard, onComplete: finishReview)
             case .right:        review.commit(.keep, onComplete: finishReview)
-            case .escape:       closeReview()
+            case .escape:
+                if review.zoom.isZoomed { review.resetZoom() } else { closeReview() }
             default:            break
             }
             return true
@@ -911,6 +1022,9 @@ struct ContentView: View {
         guard !isFlyingOff, !isDragging else { return true }
 
         switch key {
+        case .escape where zoom.isZoomed:
+            resetZoom()
+            return true
         case .enter where sorter.showsCluster:
             openReview()
             return true

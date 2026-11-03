@@ -109,6 +109,31 @@ final class PhotoSorter {
         cluster?.remaining.last ?? currentAsset
     }
 
+    /// Changes whenever a different photo goes on the card
+    var displayID: String? { displayAsset?.localIdentifier }
+
+    /// Photos are loaded this large once the user zooms in
+    static let detailSize = CGSize(width: 4096, height: 4096)
+    private var detailRequestedFor: String? = nil
+
+    /// Swaps in a sharper copy of the photo on the card, for zooming.
+    func loadDetail() {
+        guard let asset = displayAsset, detailRequestedFor != asset.localIdentifier else { return }
+        let id = asset.localIdentifier
+        detailRequestedFor = id
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .highQualityFormat
+        opts.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(
+            for: asset, targetSize: PhotoSorter.detailSize, contentMode: .aspectFit, options: opts
+        ) { image, _ in
+            DispatchQueue.main.async {
+                guard let image, self.displayAsset?.localIdentifier == id else { return }
+                self.currentImage = image
+            }
+        }
+    }
+
     // MARK: Access
 
     /// Asks for library access if needed; `completion` runs on the main thread.
@@ -147,6 +172,7 @@ final class PhotoSorter {
 
     private func loadCurrentPhoto() {
         currentImage = nil
+        detailRequestedFor = nil
         currentAlbums = []
         guard let current = currentAsset else { return }
         UserDefaults.standard.set(current.localIdentifier, forKey: PhotoSorter.positionKey)
@@ -168,8 +194,10 @@ final class PhotoSorter {
             options: opts
         ) { image, _ in
             DispatchQueue.main.async {
-                // Ignore late results for a photo the user already moved past
-                guard let image, self.displayAsset?.localIdentifier == id else { return }
+                // Ignore late results for a photo the user already moved past,
+                // and don't cover up the sharper copy loaded for zooming
+                guard let image, self.displayAsset?.localIdentifier == id,
+                      self.detailRequestedFor != id else { return }
                 self.currentImage = image
             }
         }

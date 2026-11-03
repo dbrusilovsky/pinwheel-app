@@ -13,7 +13,14 @@ final class ClusterReview {
 
     let assets: [PHAsset]
     private(set) var marks: [String: Mark] = [:]
-    private(set) var index = 0
+    private(set) var index = 0 {
+        // Every photo starts unzoomed
+        didSet { if index != oldValue { zoom = PhotoZoom() } }
+    }
+    /// Pinch-zoom on the photo being shown
+    var zoom = PhotoZoom()
+    /// The shown photo's on-screen size, for zooming from the keyboard
+    var zoomFrame: CGSize = .zero
     /// The photo flying off toward a band after being marked
     private(set) var flying: (id: String, mark: Mark)? = nil
 
@@ -58,6 +65,12 @@ final class ClusterReview {
 
     func move(by step: Int) { show(index + step) }
 
+    func zoom(by factor: CGFloat) { zoom.setScale(zoom.scale * factor, in: zoomFrame) }
+
+    func resetZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { zoom = PhotoZoom() }
+    }
+
     func show(_ i: Int) { index = min(max(i, 0), assets.count - 1) }
 }
 
@@ -72,6 +85,10 @@ struct ClusterReviewView: View {
 
     @State private var drag: CGSize = .zero
     @State private var axis: Axis? = nil
+    @State private var zoomAtPinchStart: PhotoZoom? = nil
+    @State private var panAtDragStart: CGSize? = nil
+    @State private var pinchedThisTouch = false
+    @State private var dragInProgress = false
 
     // How far a sideways drag must go to count as a mark
     private let markDistance: CGFloat = 120
@@ -91,8 +108,14 @@ struct ClusterReviewView: View {
                     .ignoresSafeArea()
                     .onTapGesture { }  // don't let taps reach the pinwheel
 
+                let shown = PlatformLayout.fit(aspect: aspect(of: review.current), in: photoBox)
                 carousel(box: photoBox, height: geo.size.height)
-                    .gesture(dragGesture)
+                    .gesture(dragGesture(frame: shown))
+                    .simultaneousGesture(pinchGesture(frame: shown, center: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)))
+                    .simultaneousGesture(
+                        TapGesture(count: 2).onEnded { if review.zoom.isZoomed { review.resetZoom() } }
+                    )
+                    .onChange(of: shown, initial: true) { _, size in review.zoomFrame = size }
 
                 HStack(spacing: 0) {
                     band(.discard, strength: max(0, -pull))
@@ -153,7 +176,8 @@ struct ClusterReviewView: View {
                 if abs(offset) <= 2 {
                     let isCurrent = i == review.index
                     let isFlying = review.flying?.id == asset.localIdentifier
-                    ReviewPhoto(asset: asset, box: box, mark: review.mark(of: asset), pull: isCurrent ? pull : 0)
+                    ReviewPhoto(asset: asset, box: box, mark: review.mark(of: asset), pull: isCurrent ? pull : 0,
+                                zoom: isCurrent ? review.zoom : PhotoZoom())
                         .scaleEffect(isCurrent ? 1 - 0.1 * abs(pull) : 0.7)
                         .rotationEffect(.degrees(isCurrent ? Double(pull) * 6 : 0))
                         .opacity(isFlying ? 0 : (isCurrent ? 1 : 0.4))
@@ -176,10 +200,48 @@ struct ClusterReviewView: View {
         .contentShape(Rectangle())
     }
 
-    private var dragGesture: some Gesture {
+    private func aspect(of asset: PHAsset) -> CGFloat {
+        asset.pixelHeight > 0 ? CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight) : 0
+    }
+
+    private func pinchGesture(frame: CGSize, center: CGPoint) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard review.flying == nil else { return }
+                if zoomAtPinchStart == nil {
+                    zoomAtPinchStart = review.zoom
+                    pinchedThisTouch = dragInProgress
+                    axis = nil
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { drag = .zero }
+                }
+                guard let start = zoomAtPinchStart else { return }
+                // The shown photo sits at the overlay's center
+                let point = CGPoint(x: value.startLocation.x - center.x, y: value.startLocation.y - center.y)
+                var next = start
+                next.setScale(start.scale * value.magnification, around: point, in: frame)
+                review.zoom = next
+            }
+            .onEnded { _ in
+                zoomAtPinchStart = nil
+                if !dragInProgress { pinchedThisTouch = false }
+                if review.zoom.scale < 1.08 { review.resetZoom() }
+            }
+    }
+
+    private func dragGesture(frame: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
                 guard review.flying == nil else { return }
+                dragInProgress = true
+                if pinchedThisTouch { return }
+                // Zoomed in, a drag looks around the photo instead of browsing or marking
+                if review.zoom.isZoomed {
+                    let start = panAtDragStart ?? review.zoom.pan
+                    panAtDragStart = start
+                    review.zoom.setPan(CGSize(width: start.width + value.translation.width,
+                                              height: start.height + value.translation.height), in: frame)
+                    return
+                }
                 // Pick the axis once per drag so browsing doesn't mark by accident
                 if axis == nil {
                     axis = abs(value.translation.width) > abs(value.translation.height) ? .horizontal : .vertical
@@ -187,6 +249,14 @@ struct ClusterReviewView: View {
                 drag = value.translation
             }
             .onEnded { value in
+                dragInProgress = false
+                if pinchedThisTouch || panAtDragStart != nil || review.zoom.isZoomed {
+                    pinchedThisTouch = false
+                    panAtDragStart = nil
+                    axis = nil
+                    drag = .zero
+                    return
+                }
                 let ended = axis
                 axis = nil
                 if ended == .horizontal, abs(value.translation.width) >= markDistance {
@@ -288,6 +358,7 @@ private struct ReviewPhoto: View {
     let mark: ClusterReview.Mark?
     /// How far the photo is being dragged toward a band (-1 discard … 1 keep)
     let pull: CGFloat
+    var zoom = PhotoZoom()
 
     @State private var image: PlatformImage? = nil
 
@@ -300,6 +371,8 @@ private struct ReviewPhoto: View {
             Color(white: 0.18)
             if let image {
                 Image(platformImage: image).resizable().scaledToFill()
+                    .scaleEffect(zoom.scale)
+                    .offset(zoom.pan)
             }
             // Tint toward the band the photo is being dragged at
             (pull > 0 ? Color.green : Color.red).opacity(Double(abs(pull)) * 0.35)
@@ -314,6 +387,12 @@ private struct ReviewPhoto: View {
         .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
         .task(id: asset.localIdentifier) {
             image = await PhotoThumbnails.load(asset, side: max(box.width, box.height) * 2)
+        }
+        // Zooming in fetches a sharper copy
+        .task(id: zoom.isZoomed) {
+            guard zoom.isZoomed,
+                  let sharp = await PhotoThumbnails.load(asset, side: PhotoSorter.detailSize.width) else { return }
+            image = sharp
         }
     }
 }
