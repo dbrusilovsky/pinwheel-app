@@ -28,6 +28,22 @@ let regularSmartAlbumSubtypes: Set<PHAssetCollectionSubtype> = [
     .smartAlbumFavorites,
 ]
 
+// MARK: - Cluster
+
+/// Photos taken together that are sorted as one: swiping the cluster moves
+/// every photo still in it.
+struct PhotoCluster {
+    /// Everyone who started in the cluster, oldest first
+    let members: [PHAsset]
+    /// Those not yet discarded during review
+    var remaining: [PHAsset]
+
+    init(members: [PHAsset]) {
+        self.members = members
+        remaining = members
+    }
+}
+
 // MARK: - Photo Sorter
 
 /// Walks the photo library newest-first and applies sort actions to the
@@ -42,14 +58,31 @@ final class PhotoSorter {
     private(set) var currentAspect: CGFloat = 3.0 / 4.0
     private(set) var currentIndex: Int = 0
     private(set) var lastError: String? = nil
+    /// The burst-like group the current photo belongs to, if any
+    private(set) var cluster: PhotoCluster? = nil
 
     var count: Int { result?.count ?? 0 }
     var isLoaded: Bool { result != nil }
     var canUndo: Bool { !history.isEmpty }
+    /// True when the card stands for several photos at once
+    var showsCluster: Bool { (cluster?.remaining.count ?? 0) >= 2 }
+
+    /// Finds the group a photo belongs to (oldest first), if any
+    var groupLookup: ((PHAsset) -> [PHAsset]?)? = nil
 
     private var result: PHFetchResult<PHAsset>? = nil
     private var forDeletionAlbum: PHAssetCollection? = nil
-    private var history: [(index: Int, asset: PHAsset, action: SortAction)] = []
+    private var history: [Step] = []
+    /// Photos already sorted as part of a cluster, skipped when moving on
+    private var consumed: Set<String> = []
+
+    private struct Step {
+        let index: Int
+        let assets: [PHAsset]
+        let action: SortAction
+        /// The cluster as it was before this step
+        let cluster: PhotoCluster?
+    }
 
     private let targetSize: CGSize
     private let contentMode: PHImageContentMode
@@ -64,6 +97,11 @@ final class PhotoSorter {
     private var currentAsset: PHAsset? {
         guard let result, result.count > 0 else { return nil }
         return result.object(at: currentIndex % result.count)
+    }
+
+    /// The photo on the card: the newest one left in the cluster, or the current photo
+    private var displayAsset: PHAsset? {
+        cluster?.remaining.last ?? currentAsset
     }
 
     // MARK: Access
@@ -105,9 +143,11 @@ final class PhotoSorter {
     private func loadCurrentPhoto() {
         currentImage = nil
         currentAlbums = []
-        guard let asset = currentAsset else { return }
+        guard let current = currentAsset else { return }
+        UserDefaults.standard.set(current.localIdentifier, forKey: positionKey)
+        if cluster == nil { cluster = lookUpCluster(for: current) }
+        guard let asset = displayAsset else { return }
         let id = asset.localIdentifier
-        UserDefaults.standard.set(id, forKey: positionKey)
         if asset.pixelWidth > 0, asset.pixelHeight > 0 {
             currentAspect = CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
         }
@@ -124,7 +164,7 @@ final class PhotoSorter {
         ) { image, _ in
             DispatchQueue.main.async {
                 // Ignore late results for a photo the user already moved past
-                guard let image, self.currentAsset?.localIdentifier == id else { return }
+                guard let image, self.displayAsset?.localIdentifier == id else { return }
                 self.currentImage = image
             }
         }
@@ -147,10 +187,40 @@ final class PhotoSorter {
                        let title = col.localizedTitle { names.append(title) }
                 }
             DispatchQueue.main.async {
-                guard self.currentAsset?.localIdentifier == id else { return }
+                guard self.displayAsset?.localIdentifier == id else { return }
                 self.currentAlbums = names
             }
         }
+    }
+
+    // MARK: Clusters
+
+    private func lookUpCluster(for asset: PHAsset) -> PhotoCluster? {
+        guard let group = groupLookup?(asset)?.filter({ !consumed.contains($0.localIdentifier) }),
+              group.count >= 2,
+              group.contains(where: { $0.localIdentifier == asset.localIdentifier }) else { return nil }
+        return PhotoCluster(members: group)
+    }
+
+    /// Looks up the current photo's group again (say, after a scan found it),
+    /// unless the user has already started reviewing it.
+    func refreshCluster() {
+        guard let current = currentAsset, cluster.map({ $0.remaining.count == $0.members.count }) ?? true else { return }
+        let found = lookUpCluster(for: current)
+        guard found?.members.map(\.localIdentifier) != cluster?.members.map(\.localIdentifier) else { return }
+        cluster = found
+        loadCurrentPhoto()
+    }
+
+    /// Sends the photos marked during review to ForDeletion. The rest stay
+    /// in the cluster; if none are left, sorting moves on.
+    func discard(_ assets: [PHAsset]) {
+        guard let before = cluster, !assets.isEmpty else { return }
+        let ids = Set(assets.map(\.localIdentifier))
+        perform(.delete, on: assets, undoing: false)
+        history.append(Step(index: currentIndex, assets: assets, action: .delete, cluster: before))
+        cluster?.remaining.removeAll { ids.contains($0.localIdentifier) }
+        if cluster?.remaining.isEmpty == true { advance() } else { loadCurrentPhoto() }
     }
 
     // MARK: ForDeletion album
@@ -174,24 +244,44 @@ final class PhotoSorter {
 
     // MARK: Actions
 
-    /// Applies `action` to the current photo and moves to the next one.
+    /// Applies `action` to the current photo (or every photo left in its
+    /// cluster) and moves to the next one.
     func apply(_ action: SortAction) {
-        guard let asset = currentAsset else { return }
-        perform(action, on: asset, undoing: false)
-        history.append((currentIndex, asset, action))
-        currentIndex = (currentIndex + 1) % count
-        loadCurrentPhoto()
+        guard let current = currentAsset else { return }
+        let assets = cluster?.remaining ?? [current]
+        perform(action, on: assets, undoing: false)
+        history.append(Step(index: currentIndex, assets: assets, action: action, cluster: cluster))
+        advance()
     }
 
-    /// Reverts the most recent action and returns to that photo.
+    /// Reverts the most recent action and returns to that photo or cluster.
     func undo() {
         guard let last = history.popLast() else { return }
-        perform(last.action, on: last.asset, undoing: true)
+        perform(last.action, on: last.assets, undoing: true)
         currentIndex = last.index
+        cluster = last.cluster
+        if let members = last.cluster?.members {
+            consumed.subtract(members.map(\.localIdentifier))
+        }
         loadCurrentPhoto()
     }
 
-    private func perform(_ action: SortAction, on asset: PHAsset, undoing: Bool) {
+    /// Moves past the current photo or cluster, skipping photos that were
+    /// already sorted with a cluster.
+    private func advance() {
+        if let members = cluster?.members {
+            consumed.formUnion(members.map(\.localIdentifier))
+        }
+        cluster = nil
+        guard let result, count > 0 else { return }
+        for _ in 0..<count {
+            currentIndex = (currentIndex + 1) % count
+            if !consumed.contains(result.object(at: currentIndex).localIdentifier) { break }
+        }
+        loadCurrentPhoto()
+    }
+
+    private func perform(_ action: SortAction, on assets: [PHAsset], undoing: Bool) {
         let album: PHAssetCollection?
         switch action {
         case .addToAlbum(let id, _):
@@ -210,10 +300,10 @@ final class PhotoSorter {
         PHPhotoLibrary.shared().performChanges {
             if let album {
                 guard let req = PHAssetCollectionChangeRequest(for: album) else { return }
-                if undoing { req.removeAssets([asset] as NSArray) }
-                else       { req.addAssets([asset] as NSArray) }
+                if undoing { req.removeAssets(assets as NSArray) }
+                else       { req.addAssets(assets as NSArray) }
             } else {
-                PHAssetChangeRequest(for: asset).isHidden = !undoing
+                for asset in assets { PHAssetChangeRequest(for: asset).isHidden = !undoing }
             }
         } completionHandler: { success, error in
             guard !success else { return }

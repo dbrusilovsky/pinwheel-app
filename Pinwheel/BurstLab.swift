@@ -105,7 +105,11 @@ final class BurstLab {
 
     var maxGap: TimeInterval = 60
     /// Neighbors further apart than this (feature-print distance) split a set
-    var threshold: Double = 0.6
+    var threshold: Double = 0.6 { didSet { groupsVersion += 1 } }
+
+    /// Bumped whenever the proposed groups may have changed, so the sorting
+    /// view knows to look up the current photo's group again
+    private(set) var groupsVersion = 0
 
     // MARK: Scan state
 
@@ -120,7 +124,10 @@ final class BurstLab {
     /// Runs of `library` taken within `maxGap` of each other, newest first
     private var clusters: [Range<Int>] = []
     /// Neighbor distances for each scanned cluster; filled in as the scan runs
-    private var clusterDistances: [[Double?]] = []
+    private var clusterDistances: [[Double?]] = [] { didSet { groupsVersion += 1 } }
+    /// Where each photo sits in `library`, and which cluster it falls in
+    private var libraryIndex: [String: Int] = [:]
+    private var clusterOf: [Int: Int] = [:]
     private var featurePrints: [String: FeaturePrintObservation] = [:]
     private var scanTask: Task<Void, Never>? = nil
 
@@ -128,13 +135,13 @@ final class BurstLab {
 
     private(set) var trials: [BurstTrial] = []
     /// How the user has grown, shrunk or thinned each candidate
-    private var windows: [String: BatchWindow] = [:]
+    private var windows: [String: BatchWindow] = [:] { didSet { groupsVersion += 1 } }
     /// Candidates the user split, mapped to the two halves that replace them
-    private var splitParts: [String: [BurstCandidate]] = [:]
+    private var splitParts: [String: [BurstCandidate]] = [:] { didSet { groupsVersion += 1 } }
     /// Feature-print distance between library[i] and library[i + 1], where known
     private var neighborDistances: [Int: Double] = [:]
-    private var dismissed: Set<String>
-    private var triedAssetIDs: Set<String> = []
+    private var dismissed: Set<String> { didSet { groupsVersion += 1 } }
+    private var triedAssetIDs: Set<String> = [] { didSet { groupsVersion += 1 } }
 
     private let dismissedKey = "pinwheel.burstLab.dismissed"
 
@@ -143,12 +150,15 @@ final class BurstLab {
     }
 
     var candidates: [BurstCandidate] {
-        var proposed: [BurstCandidate] = []
-        for (cluster, distances) in zip(clusters, clusterDistances) {
-            for run in BurstGrouping.similarRuns(distances: distances, threshold: threshold) where run.count >= 2 {
-                proposed.append(makeCandidate((cluster.lowerBound + run.lowerBound)..<(cluster.lowerBound + run.upperBound)))
-            }
-        }
+        clusterDistances.indices.flatMap(candidates(inCluster:))
+    }
+
+    /// The candidates found in one scanned cluster
+    private func candidates(inCluster k: Int) -> [BurstCandidate] {
+        let cluster = clusters[k]
+        let proposed = BurstGrouping.similarRuns(distances: clusterDistances[k], threshold: threshold)
+            .filter { $0.count >= 2 }
+            .map { makeCandidate((cluster.lowerBound + $0.lowerBound)..<(cluster.lowerBound + $0.upperBound)) }
         // Split candidates are replaced, in place, by their halves (which may be split again)
         func expand(_ candidate: BurstCandidate) -> [BurstCandidate] {
             splitParts[candidate.id].map { $0.flatMap(expand) } ?? [candidate]
@@ -157,6 +167,20 @@ final class BurstLab {
             !dismissed.contains(candidate.id)
                 && !candidate.assets.contains { triedAssetIDs.contains($0.localIdentifier) }
         }
+    }
+
+    /// The selected photos of the proposed burst that `asset` belongs to,
+    /// oldest first, or nil if it isn't part of one (or hasn't been scanned).
+    func group(containing asset: PHAsset) -> [PHAsset]? {
+        guard let index = libraryIndex[asset.localIdentifier], let k = clusterOf[index] else { return nil }
+        // A batch the user grew can reach into the clusters on either side
+        for nearby in [k, k - 1, k + 1] where clusterDistances.indices.contains(nearby) {
+            for candidate in candidates(inCluster: nearby) {
+                let included = window(for: candidate).included
+                if included.count >= 2, included.contains(index) { return included.map { library[$0] } }
+            }
+        }
+        return nil
     }
 
     private func makeCandidate(_ range: Range<Int>) -> BurstCandidate {
@@ -214,6 +238,11 @@ final class BurstLab {
         clusters = BurstGrouping.timeClusters(dates: dates, maxGap: maxGap)
             .filter { $0.count >= 2 }
             .reversed()
+        libraryIndex = Dictionary(uniqueKeysWithValues: assets.enumerated().map { ($1.localIdentifier, $0) })
+        clusterOf = [:]
+        for (k, range) in clusters.enumerated() {
+            for index in range { clusterOf[index] = k }
+        }
         clusterDistances = []
         photosChecked = 0
         photosToCheck = clusters.reduce(0) { $0 + $1.count }

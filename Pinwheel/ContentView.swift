@@ -154,6 +154,10 @@ struct PhotoCardView: View {
     // Temporary: shows which albums this photo is already in.
     // Remove albumNames parameter (and the call-site fetch) when hiding sorted photos is implemented.
     let albumNames: [String]
+    /// The cluster's other photos, fanned out behind the card
+    var stack: [PHAsset] = []
+    /// How many photos the card stands for (shown when more than one)
+    var clusterCount: Int = 1
 
     private var rotation: Double { Double(offset.width) / 26.0 }
 
@@ -197,6 +201,8 @@ struct PhotoCardView: View {
                 .strokeBorder(tintColor, lineWidth: showBorder ? 3 : 0)
                 .animation(.easeOut(duration: 0.12), value: showBorder)
         )
+        .overlay(alignment: .topTrailing) { clusterBadge }
+        .background { stackBehind }
         .overlay {
             if let label = pendingActionLabel {
                 VStack(spacing: 6) {
@@ -221,6 +227,52 @@ struct PhotoCardView: View {
         .scaleEffect(scale, anchor: scaleAnchor)
         .rotationEffect(.degrees(rotation))
         .offset(offset)
+    }
+
+    @ViewBuilder
+    private var clusterBadge: some View {
+        if clusterCount > 1 {
+            Label("\(clusterCount)", systemImage: "square.stack.fill")
+                .font(.system(size: 14, weight: .bold, design: .rounded))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.5), in: Capsule())
+                .padding(12)
+        }
+    }
+
+    // Up to two of the cluster's other photos peek out from behind
+    private var stackBehind: some View {
+        ForEach(Array(stack.prefix(2).enumerated()), id: \.element.localIdentifier) { i, asset in
+            StackedPhoto(asset: asset, size: cardSize)
+                .rotationEffect(.degrees(i == 0 ? 5 : -4))
+                .offset(x: i == 0 ? 14 : -12, y: i == 0 ? -10 : 8)
+                .zIndex(Double(-i))
+        }
+    }
+}
+
+/// A cluster photo peeking out from behind the card.
+private struct StackedPhoto: View {
+    let asset: PHAsset
+    let size: CGSize
+    @State private var image: PlatformImage? = nil
+
+    var body: some View {
+        ZStack {
+            Color(white: 0.22)
+            if let image {
+                Image(platformImage: image).resizable().scaledToFill()
+            }
+            Color.black.opacity(0.25)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.35), lineWidth: 1))
+        .task(id: asset.localIdentifier) {
+            image = await PhotoThumbnails.load(asset, side: max(size.width, size.height))
+        }
     }
 }
 
@@ -312,7 +364,11 @@ extension PlatformLayout {
     /// The largest card with the photo's own proportions that fits the box,
     /// so nothing gets cropped.
     static func cardSize(in size: CGSize, aspect: CGFloat) -> CGSize {
-        let box = cardBox(in: size)
+        fit(aspect: aspect, in: cardBox(in: size))
+    }
+
+    /// The largest size with the given proportions that fits in `box`.
+    static func fit(aspect: CGFloat, in box: CGSize) -> CGSize {
         guard aspect > 0 else { return box }
         return aspect > box.width / box.height
             ? CGSize(width: box.width, height: box.width / aspect)
@@ -357,6 +413,9 @@ struct ContentView: View {
 
     // MARK: Bursts tab (experimental)
     @State private var burstLab = BurstLab()
+    /// Keep/discard marks for the current cluster, kept if the carousel is closed early
+    @State private var review: ClusterReview? = nil
+    @State private var showingReview = false
 
     #if os(macOS)
     // MARK: Keyboard (macOS)
@@ -451,7 +510,9 @@ struct ContentView: View {
                         showBorder:         certainty >= commitThreshold && activeDirection != nil,
                         pendingActionLabel: activeDirection.flatMap { assignment(for: $0) }?.label,
                         pendingActionIcon:  activeDirection.flatMap { assignment(for: $0) }?.icon,
-                        albumNames:         showAlbumMembership ? sorter.currentAlbums : []
+                        albumNames:         showAlbumMembership ? sorter.currentAlbums : [],
+                        stack:              sorter.showsCluster ? (sorter.cluster?.remaining.dropLast().reversed() ?? []) : [],
+                        clusterCount:       sorter.showsCluster ? sorter.cluster?.remaining.count ?? 1 : 1
                     )
                     .opacity(cardOpacity)
                     .allowsHitTesting(false)
@@ -485,9 +546,15 @@ struct ContentView: View {
                                     isDragging = false
                                     let snap         = tracker.translation
                                     let snapCertainty = tracker.certainty
+                                    let wasTap = tracker.distance < 6
                                     tracker.reset()
 
-                                    if snapCertainty >= commitThreshold {
+                                    if wasTap, sorter.showsCluster, !isFlyingOff {
+                                        cardOffset = .zero
+                                        cardScale = 1.0
+                                        scaleAnchor = .center
+                                        openReview()
+                                    } else if snapCertainty >= commitThreshold {
                                         commitSwipe(translation: snap)
                                     } else {
                                         // Not committed — spring card back to center
@@ -549,6 +616,12 @@ struct ContentView: View {
                     #endif
                 }
                 .padding(.horizontal, 24)
+
+                // --- Cluster review carousel ---
+                if mode == .swipe, showingReview, let review {
+                    ClusterReviewView(review: review, onFinish: finishReview, onClose: closeReview)
+                        .zIndex(10)
+                }
             }
         }
         // Ignore the safe area on the GeometryReader itself so geo.size matches the
@@ -606,6 +679,10 @@ struct ContentView: View {
         }
         .onChange(of: mode) { _, newMode in
             if newMode == .swipe { initializePhotosIfNeeded() }
+        }
+        // A scan (or a change in the Bursts tab) may have found the current photo's group
+        .onChange(of: burstLab.groupsVersion) {
+            if !showingReview { sorter.refreshCluster() }
         }
     }
 
@@ -721,8 +798,35 @@ struct ContentView: View {
 
     private func initializePhotosIfNeeded() {
         PhotoSorter.requestAccess { granted in
-            if granted { sorter.loadIfNeeded() }
+            guard granted else { return }
+            if sorter.groupLookup == nil {
+                sorter.groupLookup = { [burstLab] in burstLab.group(containing: $0) }
+            }
+            sorter.loadIfNeeded()
+            burstLab.scanIfAuthorized()
         }
+    }
+
+    // MARK: - Cluster review
+
+    private func openReview() {
+        guard let remaining = sorter.cluster?.remaining, remaining.count >= 2 else { return }
+        // Reopening the same cluster picks up where the user left off
+        if review?.assets.map(\.localIdentifier) != remaining.map(\.localIdentifier) {
+            review = ClusterReview(assets: remaining)
+        }
+        withAnimation(.easeOut(duration: 0.2)) { showingReview = true }
+    }
+
+    private func closeReview() {
+        withAnimation(.easeOut(duration: 0.2)) { showingReview = false }
+    }
+
+    private func finishReview() {
+        guard let review else { return }
+        withAnimation(.easeOut(duration: 0.2)) { showingReview = false }
+        sorter.discard(review.discarded)
+        self.review = nil
     }
 
     #if os(macOS)
@@ -740,10 +844,25 @@ struct ContentView: View {
             return .handled
         }
 
+        if showingReview, let review {
+            switch press.key {
+            case .upArrow:    review.commit(.discard, onComplete: finishReview)
+            case .downArrow:  review.commit(.keep, onComplete: finishReview)
+            case .leftArrow:  withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: -1) }
+            case .rightArrow: withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { review.move(by: 1) }
+            case .escape:     closeReview()
+            default:          break
+            }
+            return .handled
+        }
+
         // Swallow presses while a card is moving so they don't stack up
         guard !isFlyingOff, !isDragging else { return .handled }
 
         switch press.key {
+        case .return where sorter.showsCluster:
+            openReview()
+            return .handled
         case .space, .rightArrow:
             guard sorter.count > 0 else { return .ignored }
             // No active direction, so commitSwipe applies .skip
@@ -775,7 +894,7 @@ struct ContentView: View {
     }
 
     private func undoSort() {
-        guard sorter.canUndo, !isFlyingOff else { return }
+        guard sorter.canUndo, !isFlyingOff, !showingReview else { return }
         sorter.undo()
     }
     #endif
@@ -902,6 +1021,15 @@ struct ContentView: View {
 
     // MARK: - Swipe HUD
 
+    private var idleHint: String {
+        guard sorter.showsCluster, let n = sorter.cluster?.remaining.count else { return PlatformLayout.idleHint }
+        #if os(macOS)
+        return "\(n) similar photos · drag to sort them all, or click or press ↩ to go through them"
+        #else
+        return "\(n) similar photos · swipe to sort them all, or tap to go through them"
+        #endif
+    }
+
     @ViewBuilder
     private var swipeHUD: some View {
         if let dir = activeDirection {
@@ -951,7 +1079,7 @@ struct ContentView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
-            Text(isDragging ? "Keep swiping…" : PlatformLayout.idleHint)
+            Text(isDragging ? "Keep swiping…" : idleHint)
                 .font(.system(size: 15, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(0.7))
                 .padding(.horizontal, 20)
