@@ -319,7 +319,7 @@ final class PhotoSorter {
             if album == nil { lastError = "The \(PhotoSorter.forDeletionTitle) album isn't ready yet." }
         case .hide:
             album = nil
-        case .skip:
+        case .skip, .pick:
             return
         }
         if case .hide = action {} else if album == nil { return }

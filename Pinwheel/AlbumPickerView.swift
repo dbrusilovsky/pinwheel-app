@@ -5,6 +5,9 @@ import Photos
 
 struct AlbumPickerView: View {
     var title: String = "Assign Action"
+    /// Whether "Pick Action" is offered (it is when assigning a direction,
+    /// not when it's the list Pick Action itself shows)
+    var offersPick: Bool = true
     let onSelect: (SortAction) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -33,6 +36,7 @@ struct AlbumPickerView: View {
                     quickActionRow(.skip)
                     quickActionRow(.delete)
                     quickActionRow(.hide)
+                    if offersPick { quickActionRow(.pick) }
                 }
 
                 DisclosureGroup(isExpanded: $addToAlbumExpanded) {

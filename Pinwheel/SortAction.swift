@@ -9,6 +9,8 @@ enum SortAction: Codable, Hashable {
     case delete
     case hide
     case skip
+    /// Asks which action to take, from the full list, each time it fires
+    case pick
 
     var label: String {
         switch self {
@@ -16,6 +18,7 @@ enum SortAction: Codable, Hashable {
         case .delete:                   return "Delete"
         case .hide:                     return "Hide"
         case .skip:                     return "Do Nothing"
+        case .pick:                     return "Pick Action"
         }
     }
 
@@ -25,6 +28,7 @@ enum SortAction: Codable, Hashable {
         case .delete:     return "trash"
         case .hide:       return "eye.slash"
         case .skip:       return "forward"
+        case .pick:       return "list.bullet"
         }
     }
 }

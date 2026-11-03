@@ -349,16 +349,11 @@ enum PlatformLayout {
                height: min(size.height * 0.55, size.height - 300))
     }
 
-    // Labels sit just past the card's edge along their wedge's ray (or at a
-    // fixed radius when there's no card). The card is padded by half a label
-    // (~110×50) plus a gap so labels clear its corners, and labels stay
-    // inside the window and clear of the top controls and bottom HUD.
-    static func labelDistance(in size: CGSize, angle: Double, card: CGSize?) -> CGFloat {
-        let wanted = card.map {
-            rayExit(halfSize: CGSize(width: $0.width / 2 + 67, height: $0.height / 2 + 37), angle: angle)
-        } ?? max(150, min(size.width, size.height) * 0.38)
-        let limit = rayExit(halfSize: CGSize(width: size.width / 2 - 70, height: size.height / 2 - 110), angle: angle)
-        return min(wanted, limit)
+    // Labels sit out toward the window's edge along their wedge's ray, inset
+    // enough to stay inside the window and clear of the top controls and
+    // bottom HUD. They don't move with the photo.
+    static func labelDistance(in size: CGSize, angle: Double) -> CGFloat {
+        rayExit(halfSize: CGSize(width: size.width / 2 - 70, height: size.height / 2 - 110), angle: angle)
     }
 
     /// Distance from the center of a rectangle to its edge along `angle` (degrees).
@@ -387,7 +382,7 @@ enum PlatformLayout {
     }
 
     // Labels stay at a fixed radius; the card covers them while sorting
-    static func labelDistance(in size: CGSize, angle: Double, card: CGSize?) -> CGFloat { 150 }
+    static func labelDistance(in size: CGSize, angle: Double) -> CGFloat { 150 }
 
     static func openPhotoSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -431,6 +426,8 @@ struct ContentView: View {
     @State private var config = ConfigStore(storageKey: "pinwheel.swipeConfig")
     @State private var assigningDirection: SwipeDirection? = nil
     @State private var showingAlbumPicker = false
+    /// A swipe landed on "Pick Action"; holds the swipe so the card can fly off the same way
+    @State private var pickingTranslation: CGSize? = nil
     @State private var showingAuthAlert = false
 
     // MARK: Swipe mode — gesture
@@ -529,10 +526,7 @@ struct ContentView: View {
                 // --- Wedge labels (both modes; non-interactive in swipe mode) ---
                 ForEach(SwipeDirection.allCases, id: \.self) { dir in
                     wedgeLabel(for: dir, center: center,
-                               distance: PlatformLayout.labelDistance(
-                                   in: geo.size, angle: dir.midAngle,
-                                   card: mode == .swipe ? cardSize : nil))
-                        .animation(.easeOut(duration: 0.2), value: cardSize)
+                               distance: PlatformLayout.labelDistance(in: geo.size, angle: dir.midAngle))
                 }
 
                 // --- Swipe mode: photo card + gesture ---
@@ -692,6 +686,17 @@ struct ContentView: View {
                 assigningDirection = nil
             }
         }
+        .sheet(isPresented: Binding(
+            get: { pickingTranslation != nil },
+            set: { if !$0 { pickingTranslation = nil } }
+        )) {
+            AlbumPickerView(title: sorter.showsCluster ? "Sort These Photos" : "Sort This Photo", offersPick: false) { action in
+                let translation = pickingTranslation ?? CGSize(width: 0, height: 200)
+                pickingTranslation = nil
+                // Let the sheet start closing before the card flies off
+                DispatchQueue.main.async { commitSwipe(translation: translation, action: action) }
+            }
+        }
         .alert("Photo Library Access Required", isPresented: $showingAuthAlert) {
             Button("Open Settings") { PlatformLayout.openPhotoSettings() }
             Button("Cancel", role: .cancel) {}
@@ -810,15 +815,9 @@ struct ContentView: View {
                     .font(.system(size: 22))
                     .foregroundColor(.white.opacity(0.55))
             }
-            HStack(spacing: 6) {
-                Text(dir.rawValue)
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundColor(.white.opacity(0.65))
-                    .tracking(1)
-                #if os(macOS)
-                if let key = keyMap.key(for: dir) { KeyCap(label: key) }
-                #endif
-            }
+            #if os(macOS)
+            if let key = keyMap.key(for: dir) { KeyCap(label: key) }
+            #endif
         }
         .position(x: x, y: y)
         .allowsHitTesting(false)
@@ -973,8 +972,22 @@ struct ContentView: View {
     /// Flies the card off along `translation` and applies the active
     /// direction's action, or `action` when given (as for the Delete key).
     private func commitSwipe(translation: CGSize, action: SortAction? = nil) {
-        isFlyingOff = true
         let committedAction = action ?? activeDirection.flatMap { assignment(for: $0) } ?? .skip  // capture before animation clears it
+        if committedAction == .pick {
+            // Hold the card in place and ask which action to take
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.72)) {
+                cardOffset = .zero
+                cardScale  = 1.0
+            }
+            withAnimation(.easeOut(duration: 0.2)) {
+                certainty       = 0
+                activeDirection = nil
+            }
+            scaleAnchor = .center
+            pickingTranslation = translation
+            return
+        }
+        isFlyingOff = true
         let dist = max(sqrt(translation.width * translation.width +
                             translation.height * translation.height), 1)
         let flyTarget = CGSize(
@@ -1116,7 +1129,7 @@ struct ContentView: View {
                     .animation(.easeOut(duration: 0.08), value: angleDegrees)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(dir.fullName)
+                    Text(assignment(for: dir)?.label ?? "Do Nothing")
                         .font(.system(size: 20, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     HStack(spacing: 8) {
@@ -1142,8 +1155,8 @@ struct ContentView: View {
                     .fill(dir.color)
                     .frame(width: 36, height: 36)
                     .overlay(
-                        Text(dir.rawValue)
-                            .font(.system(size: 12, weight: .bold))
+                        Image(systemName: assignment(for: dir)?.icon ?? "forward")
+                            .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.white)
                     )
                     .opacity(Double(0.4 + 0.6 * certainty))
