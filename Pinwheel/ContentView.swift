@@ -433,6 +433,9 @@ struct ContentView: View {
     /// A swipe landed on "Pick Action"; holds the swipe so the card can fly off the same way
     @State private var pickingTranslation: CGSize? = nil
     @State private var showingAuthAlert = false
+    /// Photos in ForDeletion when the user asked to empty it
+    @State private var confirmingEmpty: Int? = nil
+    @State private var emptiedMessage: String? = nil
 
     // MARK: Swipe mode — gesture
     @State private var tracker = GestureCertainty()
@@ -693,6 +696,7 @@ struct ContentView: View {
                         #if os(macOS)
                         if mode == .swipe { undoButton; redoButton }
                         #endif
+                        if mode == .swipe { emptyForDeletionButton }
                     }
                     .padding(.top, PlatformLayout.topInset)
                     Spacer()
@@ -760,6 +764,32 @@ struct ContentView: View {
                 // Let the sheet start closing before the card flies off
                 DispatchQueue.main.async { commitSwipe(translation: translation, action: action) }
             }
+        }
+        .alert(
+            confirmingEmpty == 0 ? "\(PhotoSorter.forDeletionTitle) Is Empty" : "Delete \(confirmingEmpty ?? 0) Photos?",
+            isPresented: Binding(get: { confirmingEmpty != nil }, set: { if !$0 { confirmingEmpty = nil } })
+        ) {
+            if confirmingEmpty == 0 {
+                Button("OK", role: .cancel) {}
+            } else {
+                Button("Delete", role: .destructive) {
+                    sorter.emptyForDeletion { deleted in
+                        if deleted > 0 { emptiedMessage = "Deleted \(deleted) photos. They're in Recently Deleted for 30 days if you change your mind." }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+        } message: {
+            if confirmingEmpty == 0 {
+                Text("Nothing has been sorted into \(PhotoSorter.forDeletionTitle) yet.")
+            } else {
+                Text("Everything in \(PhotoSorter.forDeletionTitle) will be deleted from your library and moved to Recently Deleted, where you can recover it for about 30 days. Undo history will be cleared.")
+            }
+        }
+        .alert("Photos Deleted", isPresented: Binding(get: { emptiedMessage != nil }, set: { if !$0 { emptiedMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(emptiedMessage ?? "")
         }
         .alert("Photo Library Access Required", isPresented: $showingAuthAlert) {
             Button("Open Settings") { PlatformLayout.openPhotoSettings() }
@@ -1192,6 +1222,18 @@ struct ContentView: View {
         .help("Redo (⇧⌘Z)")
     }
     #endif
+
+    // MARK: - Emptying ForDeletion
+
+    private var emptyForDeletionButton: some View {
+        Button { confirmingEmpty = sorter.forDeletionCount } label: {
+            chromeIcon("trash.slash")
+        }
+        #if os(macOS)
+        .buttonStyle(.plain)
+        .help("Delete the photos in \(PhotoSorter.forDeletionTitle) for real…")
+        #endif
+    }
 
     // MARK: - Saved setups
 

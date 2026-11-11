@@ -263,6 +263,56 @@ final class PhotoSorter {
 
     // MARK: ForDeletion album
 
+    /// How many photos are waiting in ForDeletion.
+    var forDeletionCount: Int {
+        guard let forDeletionAlbum else { return 0 }
+        return PHAsset.fetchAssets(in: forDeletionAlbum, options: nil).count
+    }
+
+    /// Really deletes everything in ForDeletion. The system asks the user to
+    /// confirm, and the photos go to Recently Deleted. `completion` gets the
+    /// number deleted (0 if the user said no).
+    func emptyForDeletion(completion: @escaping (Int) -> Void) {
+        guard let forDeletionAlbum else { completion(0); return }
+        let assets = PHAsset.fetchAssets(in: forDeletionAlbum, options: nil)
+        var doomed: [PHAsset] = []
+        assets.enumerateObjects { asset, _, _ in doomed.append(asset) }
+        guard !doomed.isEmpty else { completion(0); return }
+
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(doomed as NSArray)
+        } completionHandler: { success, error in
+            DispatchQueue.main.async {
+                guard success else {
+                    // Saying no in the system's dialog isn't an error worth reporting
+                    if (error as? PHPhotosError)?.code != .userCancelled {
+                        self.lastError = error?.localizedDescription ?? "Couldn't delete the photos."
+                    }
+                    completion(0)
+                    return
+                }
+                self.forget(doomed)
+                completion(doomed.count)
+            }
+        }
+    }
+
+    /// Drops deleted photos from sorting: they're skipped from now on, and
+    /// undo/redo can't reach them anymore.
+    private func forget(_ deleted: [PHAsset]) {
+        let ids = Set(deleted.map(\.localIdentifier))
+        consumed.formUnion(ids)
+        history = []
+        redoStack = []
+        if let current = currentAsset, ids.contains(current.localIdentifier) {
+            cluster = nil
+            advance()
+        } else if let c = cluster, c.members.contains(where: { ids.contains($0.localIdentifier) }) {
+            cluster = nil
+            loadCurrentPhoto()
+        }
+    }
+
     private func ensureForDeletionAlbum() {
         let opts = PHFetchOptions()
         opts.predicate = NSPredicate(format: "title = %@", PhotoSorter.forDeletionTitle)
