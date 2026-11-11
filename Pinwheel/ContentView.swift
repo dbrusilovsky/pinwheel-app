@@ -1226,12 +1226,27 @@ struct ContentView: View {
     // MARK: - Emptying ForDeletion
 
     private var emptyForDeletionButton: some View {
-        Button { confirmingEmpty = sorter.forDeletionCount } label: {
+        Button {
+            sorter.refreshForDeletionCount()
+            confirmingEmpty = sorter.forDeletionCount
+        } label: {
             chromeIcon("trash.slash")
+                .overlay(alignment: .topTrailing) {
+                    // How many photos are waiting to be deleted
+                    if sorter.forDeletionCount > 0 {
+                        Text("\(sorter.forDeletionCount)")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .frame(minWidth: 18, minHeight: 18)
+                            .background(Color.red, in: Capsule())
+                            .offset(x: 6, y: -6)
+                    }
+                }
         }
         #if os(macOS)
         .buttonStyle(.plain)
-        .help("Delete the photos in \(PhotoSorter.forDeletionTitle) for real…")
+        .help("Delete the \(sorter.forDeletionCount) photos in \(PhotoSorter.forDeletionTitle) at once (one confirmation)…")
         #endif
     }
 

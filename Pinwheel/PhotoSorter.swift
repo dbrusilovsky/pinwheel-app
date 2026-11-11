@@ -51,9 +51,10 @@ struct PhotoCluster {
 @Observable
 final class PhotoSorter {
     static let forDeletionTitle = "ForDeletion"
-    /// Experiment: Delete removes photos from the library right away (to
-    /// Recently Deleted) instead of collecting them in ForDeletion.
-    static let deletesForReal = true
+    /// Delete removes photos from the library right away (to Recently
+    /// Deleted) instead of collecting them in ForDeletion. Off: the system
+    /// asks to confirm every deletion, so they're batched in ForDeletion.
+    static let deletesForReal = false
 
     private(set) var currentImage: PlatformImage? = nil
     private(set) var currentAlbums: [String] = []
@@ -271,10 +272,12 @@ final class PhotoSorter {
 
     // MARK: ForDeletion album
 
-    /// How many photos are waiting in ForDeletion.
-    var forDeletionCount: Int {
-        guard let forDeletionAlbum else { return 0 }
-        return PHAsset.fetchAssets(in: forDeletionAlbum, options: nil).count
+    /// How many photos are waiting in ForDeletion
+    private(set) var forDeletionCount = 0
+
+    func refreshForDeletionCount() {
+        guard let forDeletionAlbum else { forDeletionCount = 0; return }
+        forDeletionCount = PHAsset.fetchAssets(in: forDeletionAlbum, options: nil).count
     }
 
     /// Really deletes everything in ForDeletion. The system asks the user to
@@ -300,6 +303,7 @@ final class PhotoSorter {
                     return
                 }
                 self.forget(doomed)
+                self.refreshForDeletionCount()
                 completion(doomed.count)
             }
         }
@@ -357,6 +361,7 @@ final class PhotoSorter {
         let existing = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: opts)
         if let album = existing.firstObject {
             forDeletionAlbum = album
+            refreshForDeletionCount()
             return
         }
         PHPhotoLibrary.shared().performChanges {
@@ -455,7 +460,10 @@ final class PhotoSorter {
                 for asset in assets { PHAssetChangeRequest(for: asset).isHidden = !undoing }
             }
         } completionHandler: { success, error in
-            guard !success else { return }
+            guard !success else {
+                if case .delete = action { DispatchQueue.main.async { self.refreshForDeletionCount() } }
+                return
+            }
             DispatchQueue.main.async {
                 self.lastError = error?.localizedDescription ?? "The photo library change failed."
             }
