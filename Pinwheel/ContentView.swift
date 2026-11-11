@@ -783,7 +783,7 @@ struct ContentView: View {
             if confirmingEmpty == 0 {
                 Text("Nothing has been sorted into \(PhotoSorter.forDeletionTitle) yet.")
             } else {
-                Text("Everything in \(PhotoSorter.forDeletionTitle) will be deleted from your library and moved to Recently Deleted, where you can recover it for about 30 days. Undo history will be cleared.")
+                Text("Everything in \(PhotoSorter.forDeletionTitle) will be deleted from your library and moved to Recently Deleted, where you can recover it for about 30 days. It can't be undone here.")
             }
         }
         .alert("Photos Deleted", isPresented: Binding(get: { emptiedMessage != nil }, set: { if !$0 { emptiedMessage = nil } })) {

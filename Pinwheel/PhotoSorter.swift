@@ -51,6 +51,9 @@ struct PhotoCluster {
 @Observable
 final class PhotoSorter {
     static let forDeletionTitle = "ForDeletion"
+    /// Experiment: Delete removes photos from the library right away (to
+    /// Recently Deleted) instead of collecting them in ForDeletion.
+    static let deletesForReal = true
 
     private(set) var currentImage: PlatformImage? = nil
     private(set) var currentAlbums: [String] = []
@@ -255,8 +258,13 @@ final class PhotoSorter {
     private func record(discarding assets: [PHAsset]) {
         guard let before = cluster, !assets.isEmpty else { return }
         let ids = Set(assets.map(\.localIdentifier))
-        perform(.delete, on: assets, undoing: false)
-        history.append(Step(kind: .discard, index: currentIndex, assets: assets, action: .delete, cluster: before))
+        let step = Step(kind: .discard, index: currentIndex, assets: assets, action: .delete, cluster: before)
+        if PhotoSorter.deletesForReal {
+            deletePermanently(assets, restoring: step)
+        } else {
+            perform(.delete, on: assets, undoing: false)
+            history.append(step)
+        }
         cluster?.remaining.removeAll { ids.contains($0.localIdentifier) }
         if cluster?.remaining.isEmpty == true { advance() } else { loadCurrentPhoto() }
     }
@@ -297,17 +305,47 @@ final class PhotoSorter {
         }
     }
 
+    /// Deletes photos from the library (the system asks first). The sorter
+    /// has already moved on; if the user says no, it goes back to `step`'s
+    /// photo as it was. Deletions can't be undone here, only recovered from
+    /// Recently Deleted.
+    private func deletePermanently(_ assets: [PHAsset], restoring step: Step) {
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(assets as NSArray)
+        } completionHandler: { success, error in
+            DispatchQueue.main.async {
+                if success {
+                    self.forget(assets)
+                    return
+                }
+                if (error as? PHPhotosError)?.code != .userCancelled {
+                    self.lastError = error?.localizedDescription ?? "Couldn't delete the photo."
+                }
+                self.currentIndex = step.index
+                self.cluster = step.cluster
+                if let members = step.cluster?.members {
+                    self.consumed.subtract(members.map(\.localIdentifier))
+                }
+                self.loadCurrentPhoto()
+            }
+        }
+    }
+
     /// Drops deleted photos from sorting: they're skipped from now on, and
-    /// undo/redo can't reach them anymore.
+    /// undo/redo steps that involve them are dropped.
     private func forget(_ deleted: [PHAsset]) {
         let ids = Set(deleted.map(\.localIdentifier))
         consumed.formUnion(ids)
-        history = []
-        redoStack = []
+        let touchesDeleted = { (step: Step) in step.assets.contains { ids.contains($0.localIdentifier) } }
+        history.removeAll(where: touchesDeleted)
+        redoStack.removeAll(where: touchesDeleted)
+        // A cluster whose kept photos all survived stays on screen, even if
+        // the photo sorting had reached was one of the deleted ones
+        if let c = cluster, !c.remaining.contains(where: { ids.contains($0.localIdentifier) }) { return }
         if let current = currentAsset, ids.contains(current.localIdentifier) {
             cluster = nil
             advance()
-        } else if let c = cluster, c.members.contains(where: { ids.contains($0.localIdentifier) }) {
+        } else if cluster != nil {
             cluster = nil
             loadCurrentPhoto()
         }
@@ -342,8 +380,14 @@ final class PhotoSorter {
     private func record(_ action: SortAction) {
         guard let current = currentAsset else { return }
         let assets = cluster?.remaining ?? [current]
+        let step = Step(kind: .sort, index: currentIndex, assets: assets, action: action, cluster: cluster)
+        if action == .delete, PhotoSorter.deletesForReal {
+            advance()
+            deletePermanently(assets, restoring: step)
+            return
+        }
         perform(action, on: assets, undoing: false)
-        history.append(Step(kind: .sort, index: currentIndex, assets: assets, action: action, cluster: cluster))
+        history.append(step)
         advance()
     }
 
